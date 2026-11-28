@@ -1,4 +1,4 @@
-# ios-ugg
+# iOS-ugg
 
 Experimental **iOS 16.7.16 (`20H392`) / XNU 8796** port and bring-up toolkit for the **Xiaomi Redmi Note 5A Prime (`ugg`, Qualcomm Snapdragon 435 / `MSM8940`)**, built on top of [`console-ramoops/ios-santoni`](https://github.com/console-ramoops/ios-santoni) and [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet).
 
