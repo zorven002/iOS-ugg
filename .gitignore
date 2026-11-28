@@ -1,0 +1,21 @@
+# Never commit Apple binaries, IPSWs, DMGs, rootfs images, kernels, or personal backups
+*.img
+*.simg
+*.dmg
+*.ipsw
+*.ipa
+*.tipa
+*.adt
+*.im4p
+*.dtb
+*.bin
+*.tracev3
+*.ips
+kernel.*
+backup/
+out/
+phone_diag/
+ipas/
+__pycache__/
+*.pyc
+.DS_Store

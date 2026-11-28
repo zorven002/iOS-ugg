@@ -1,0 +1,126 @@
+# ios-ugg
+
+Experimental **iOS 16.7.16 (`20H392`) / XNU 8796** port and bring-up toolkit for the **Xiaomi Redmi Note 5A Prime (`ugg`, Qualcomm Snapdragon 435 / `MSM8940`)**, built on top of [`console-ramoops/ios-santoni`](https://github.com/console-ramoops/ios-santoni) and [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet).
+
+> **Disclaimer:** This repository contains **only open-source patches, documentation, and build/flashing scripts**. No Apple IPSW files, DMGs, device trees (`d22ap.adt`), XNU binaries, or personal device partitions/EFS backups are included or distributed here. You must supply Apple's iOS 16.7.16 (`iPhone10,3` / `D22AP`) IPSW and your own stock `boot.img` DTB locally.
+
+---
+
+## Verified Hardware Status (`xiaomi,ugg`)
+
+Tested on **Xiaomi Redmi Note 5A Prime (`ugg`, MSM8940, 4 GB RAM, 64 GB eMMC)**:
+
+| Area | Status | Notes |
+|---|---|---|
+| Bare-metal shim & XNU 8796 | **Working** | Temporary RAM boot via `fastboot boot` (stock Android `boot` & `recovery` untouched) |
+| CPU / SMP | **Working (`cpus=4`)** | 4× Cortex-A53 cluster (`0x100..0x103`, SGI1 verified). `cpus=8` has the known MSM8937/8940 5–7 min cross-cluster penalty |
+| Internal eMMC 5.1 (`7824900.sdhci`) | **Working (RW)** | 25 MHz, 8-bit HS; mounts 16 GiB case-sensitive journaled HFS+ rootfs on `userdata` (`mmcblk0p48`) |
+| Display (`720×1280` 24-bpp BGR) | **Working (CPU)** | Continuous splash framebuffer at `0x90001000`, `AppleCLCD` 30 Hz CPU presentation |
+| Touchscreen | **Working** | FocalTech (`0x38`) works out of the box; optional Goodix GT9xx fallback patch included in `patches/0231-ugg-goodix-gt9xx-touch.patch` |
+| Physical Buttons | **Working** | Power (`PM8937 PON 0x810` bit 0), Vol Down (bit 1), Vol Up (`TLMM GPIO 91` active-low) |
+| iOS 16.7.16 UI | **Working** | `launchd`, 43 `dyld_shared_cache` slices, `backboardd`, `SpringBoard`, Lock Screen, Home Screen, Control Center, Settings |
+| Activation | **Working** | Native `mobileactivationd` Hactivation (`Activation State: Activated`) via `/chosen` security-status properties |
+| Stock iOS 16 Wallpapers | **Working** | 48 `.HEIC` layers converted to lossless `.png` via `heif-convert` + `main.caml` update |
+| Offline `.ipa` Sideloading | **Working** | Pure-UIKit signed/ad-hoc ARM64 `.ipa` bundles installed into `/Applications/` (tested with `iSH.app`) |
+| Adreno 505 GPU / Wi-Fi / Audio / Cellular | **Not working** | CPU rendering only; no hardware GLES shaders, WCN3680 Wi-Fi, audio, or baseband yet |
+
+---
+
+## Key `ugg` Discoveries & Fixes
+
+1. **Exact `santoni` Hardware Alignment:** `ugg` (`MSM8940`) shares `santoni`'s (`MSM8937`/`MSM8940`) `splash_region` (`0x90000000`, active framebuffer `0x90001000` 720×1280 24-bpp BGR), XPU carve-out ceiling (`0x8ea00000` < `PHYS_BASE 0x98000000`), SDCC1 eMMC (`0x07824900`), SPMI (`0x0200f000`), PM8937 PON (`0x800`), and Vol Up (`GPIO 91`). Only the appended Qualcomm DTB must be replaced with `ugg`'s pristine `xiaomi,ugg` DTB extracted from stock `boot.img`.
+2. **Required `/System/Volumes/VM` Swap Directory:** Because `santoni`/`sweet` XNU is built on the macOS configuration (`XNU_TARGET_OS_OSX`), its VM swapfile path is hardcoded to **`/System/Volumes/VM/swapfile`** (not `/private/var/vm`). Creating `/System/Volumes/VM` (`root:wheel`, `0755`) eliminates `Failed to open swap file 2` (`ENOENT`) and prevents Jetsam memory-pressure thrashing under the 640 MiB bootstrap pmap budget.
+3. **One-Time First-Boot App Registration (~15–20 min):** Even with `DataMigration` skipped (`LastSystemVersion = 20H392`), on a brand-new rootfs `installd` creates containers alphabetically (**A → Z**) for all ~150+ built-in system apps and extensions behind the Apple logo (~15–20 minutes on `cpus=4`). **Do not interrupt or re-sync `userdata` during this first boot** — once it completes, subsequent boots take **~1–2 minutes**.
+4. **Goodix GT9xx Fallback Patch (`patches/0231-ugg-goodix-gt9xx-touch.patch`):** Some `ugg` panels ship with Goodix GT9xx (`0x5d`/`0x14`) instead of FocalTech (`0x38`). The included patch adds clean GT9xx fallback probing & multi-touch reporting while preserving FocalTech behavior and passing all 75/75 `test_santoni_touch.py` + 5/5 simulated GT9xx I2C-slave tests.
+
+---
+
+## Repository Layout
+
+```text
+ios-ugg/
+├── README.md
+├── LICENSE
+├── .gitignore
+├── docs/
+│   └── hardware-ugg.md                  # MSM8940 / xiaomi,ugg memory, MMIO & partition map
+├── patches/
+│   └── 0231-ugg-goodix-gt9xx-touch.patch # Optional Goodix GT9xx fallback touch driver patch
+├── tests/
+│   └── test_ugg_goodix.c                # Standalone simulated Goodix GT9xx I2C-slave unit test
+└── scripts/
+    ├── pack_ugg_boot.sh                 # Build ugg shim + ADT + RAM-bootable boot.img
+    ├── patch_ugg_rootfs.sh              # Apply /System/Volumes/VM, migration skip, HEIC->PNG wallpapers & IPA install
+    ├── sync_userdata_diff.py            # Fast 4-way parallel 64 MiB block-diff userdata sync & verify
+    └── pull_system_log.py               # Pull 4 MiB persistent boot log from system & safely restore system head
+```
+
+---
+
+## Quick Start Guide
+
+### 1. Prerequisites
+- Unlocked bootloader + **OrangeFox** or **TWRP** recovery on Redmi Note 5A Prime (`ugg`)
+- `adb` and `fastboot` on host PC
+- Linux or WSL 2 Ubuntu with: `clang`, `lld`, `llvm`, `python3`, `python3-yaml`, `hfsprogs`, `apfs-fuse`, `lzfse`, `libheif-examples` (`heif-convert`), `libheif-plugin-libde265`, and kernel `hfsplus` module (or KVM micro-VM on WSL 2)
+- Local clone of [`console-ramoops/ios-santoni`](https://github.com/console-ramoops/ios-santoni) (`santoni` branch) + XNU kernel binary (`kernel.development.santoni`)
+- Apple's official iOS 16.7.16 (`20H392`) IPSW for `iPhone10,3` (`D22AP`)
+
+### 2. Full Safety Backup (Mandatory!)
+Before touching `userdata`, back up your critical partitions from Recovery over ADB:
+- `persist`, `modem`, `dsp`, `modemst1`, `modemst2`, `fsg`, `fsc` (EFS / IMEI)
+- `boot`, `recovery`, `aboot`, `splash`, `sec`, `misc`
+- First 8 MiB of `system` (`dd if=/dev/block/by-name/system of=/tmp/system_head8m.img bs=1048576 count=8`) if you plan to use `sweetlog=1`
+
+Extract the pristine `xiaomi,ugg` DTB from your stock `boot.img` (it lives right after the stock Android kernel image) and save it as `ugg-pristine.dtb`.
+
+### 3. Build & Patch the 16 GiB HFS+ Rootfs
+1. Extract `DeviceTree.d22ap.im4p` from the `iPhone10,3` 16.7.16 IPSW and decode it to `ios-santoni/research/ipsw-x/d22ap.adt`.
+2. Build the base 16 GiB case-sensitive journaled HFS+ image (`iosroot.img`) using `ios-santoni/tools/mkiosroot.sh` and `ios-santoni/tools/sweet-root-tweaks.py`.
+3. Mount `iosroot.img` read-write (`mount -t hfsplus -o loop,force`) and run `scripts/patch_ugg_rootfs.sh`:
+   ```bash
+   sudo bash scripts/patch_ugg_rootfs.sh /mnt/iosroot --wallpapers --ipa /path/to/iSH.ipa
+   ```
+   This creates `/System/Volumes/VM` (fixing XNU swap), seeds `com.apple.migration.plist` (`LastSystemVersion=20H392`), converts all 48 `.HEIC` stock wallpaper layers to `.png`, and optionally installs an offline ARM64 `.ipa` into `/Applications/`.
+4. Unmount cleanly and run `fsck.hfsplus -f -y iosroot.img`.
+
+### 4. Pack the `ugg` RAM-Boot Image
+```bash
+bash scripts/pack_ugg_boot.sh \
+  --repo /path/to/ios-santoni \
+  --dtb /path/to/ugg-pristine.dtb \
+  --kernel /path/to/kernel.development.santoni \
+  --out ./ugg-ios-boot.img \
+  --cpus 4
+```
+Use `--log` only when debugging (writes 4 MiB ring buffer to `system` — restore `system_head8m.img` afterward with `scripts/pull_system_log.py`).
+
+### 5. Flash `userdata` & RAM-Boot iOS 16
+> **Warning:** Writing `iosroot.img` to `userdata` (`mmcblk0p48`) replaces Android's `/data` partition. Back up personal data first.
+
+1. In OrangeFox Recovery, sync `iosroot.img` to `userdata`:
+   ```bash
+   python3 scripts/sync_userdata_diff.py --img iosroot.img --block /dev/block/mmcblk0p48 --boot ugg-ios-boot.img
+   ```
+2. On the **first boot**, keep the phone plugged in on the Apple logo for **~15–20 minutes** while `installd` creates the initial app containers (**A → Z**). Once finished, the iOS 16 Lock Screen will appear.
+3. All future boots via `fastboot boot ugg-ios-boot.img` take **~1–2 minutes**.
+
+### 6. Returning to Android Safely
+Because Android's `boot`, `recovery`, and `system` partitions are never overwritten (when using `sweetlog=0` or after restoring `system_head8m.img`):
+1. Hold **`Power + Vol Up`** to enter **OrangeFox Recovery**.
+2. Go to **Wipe → Format Data** (type `yes`) to restore an `ext4`/`f2fs` Android `/data` partition.
+3. Reboot to System — Android boots normally.
+
+---
+
+## Credits & Upstream Projects
+
+- [`console-ramoops/ios-santoni`](https://github.com/console-ramoops/ios-santoni) — MSM8937/MSM8940 XNU 8796 kernel patches, SDHCI eMMC, 24-bpp `AppleCLCD`, FocalTech touch, and button drivers
+- [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet) — Original XNU 8796 Android bring-up, IOSurface/IOMFB, HID, AMFI, and rootfs tooling
+- [`xiongnemo/hakios-alioth`](https://github.com/xiongnemo/hakios-alioth) — Inspiration for offline `.ipa` sideloading workflows
+- [`sgan81/apfs-fuse`](https://github.com/sgan81/apfs-fuse) — Reading Apple APFS IPSW disk images on Linux
+- Apple Open Source — XNU 8796.141.3 & IOHIDFamily
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
