@@ -18,10 +18,12 @@ Hardware measurements collected from live device tree (`/sys/firmware/devicetree
 
 | Region | Physical Address / Size | Notes |
 |---|---|---|
-| Hardware XPU carve-outs | Ends at `0x8ea00000` | Strictly below `PHYS_BASE` |
+| Lower DRAM Bank (`/proc/iomem`) | `0x10000000` – `0x849fffff` (1,866 MiB) | Below Qualcomm carve-out hole |
+| Hardware XPU carve-outs | `0x84a00000` – `0x8e9fffff` (160 MiB) | Modem, ADSP, WCNSS, TZ/SMEM |
+| Upper DRAM Bank (`/proc/iomem`) | `0x8ea00000` – `0xffffffff` (1,814 MiB) | Ends at 4 GiB (`0xffffffff`); `0xf1100000..0xffffffff` holds Linux CMA/qseecom reserved blocks |
 | `splash_region` | `0x90000000`, 20 MiB | Continuous splash framebuffer |
 | Active Panel Framebuffer | `0x90001000`, `720×1280`, stride `2160`, 24-bpp BGR | MIPI DSI panel (e.g. `hx_otm1901a`) |
-| XNU `PHYS_BASE` / `MEM_SIZE` | `0x98000000` / `0x28000000` (640 MiB) | Clear of all Qualcomm carve-outs; fits 4K bootstrap L1 pmap |
+| XNU `PHYS_BASE` / `MEM_SIZE` | `0x98000000` / up to `0x58000000` (**1,408 MiB**) | Clear of all carve-outs & `0xf1100000` reserved tail; fits 8-page `_bootstrap_pagetables` (`640 MiB` default when running unpatched GPU `SGPU_DMA_END=0xc0000000`) |
 
 ## Storage & Partition Layout (64 GB eMMC)
 

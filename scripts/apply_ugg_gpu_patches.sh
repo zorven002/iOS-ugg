@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Stage/apply the ugg Adreno 505 GPU + touch patches onto an ios-santoni checkout
+# before triggering GitHub Actions CI (kernel + userspace_only=gles builds).
+#
+# Usage:
+#   bash scripts/apply_ugg_gpu_patches.sh --repo /path/to/ios-santoni [--check | --revert] [--with-goodix] [--with-perf-net]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+UGG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO=""
+MODE="apply"
+WITH_GOODIX=0
+WITH_PERF_NET=1
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repo)          REPO="$(realpath "$2")"; shift 2 ;;
+        --check)         MODE="check"; shift ;;
+        --revert)        MODE="revert"; shift ;;
+        --with-goodix)   WITH_GOODIX=1; shift ;;
+        --gpu-only)      WITH_PERF_NET=0; shift ;;
+        --with-perf-net) WITH_PERF_NET=1; shift ;;
+        *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -d "$REPO/xnu/patches" && -d "$REPO/tools/santoni-graphics" ]] || {
+    echo "Error: --repo must point to an ios-santoni checkout" >&2
+    exit 1
+}
+
+P_GOODIX="$UGG_ROOT/patches/0231-ugg-goodix-gt9xx-touch.patch"
+P_KERNEL="$UGG_ROOT/patches/0232-ugg-gpu-springboard-coreimage-dyld.patch"
+P_USER="$UGG_ROOT/patches/0233-ugg-sweet-eagl-mesa-gpu-fixes.patch"
+P_EXTRA_KERNEL=(
+    "$UGG_ROOT/patches/0235-ugg-ram-gpu-dma-ceiling.patch"
+    "$UGG_ROOT/patches/0236-ugg-emmc-50mhz-hs.patch"
+    "$UGG_ROOT/patches/0237-ugg-chipidea-usb-ecm.patch"
+    "$UGG_ROOT/patches/0238-ugg-wcnss-probe.patch"
+)
+
+case "$MODE" in
+    check)
+        echo "== Checking 0233 userspace/Mesa patch against $REPO =="
+        git -C "$REPO" apply --check "$P_USER"
+        echo "OK: 0233 applies cleanly."
+        echo "== Checking kernel patches present =="
+        test -s "$P_KERNEL" && echo "OK: $(basename "$P_KERNEL") present."
+        for p in "${P_EXTRA_KERNEL[@]}"; do
+            test -s "$p" && echo "OK: $(basename "$p") present."
+        done
+        ;;
+    apply)
+        if [[ "$WITH_GOODIX" -eq 1 ]]; then
+            cp -f "$P_GOODIX" "$REPO/xnu/patches/"
+            echo "Staged $(basename "$P_GOODIX") -> $REPO/xnu/patches/"
+        fi
+        cp -f "$P_KERNEL" "$REPO/xnu/patches/"
+        echo "Staged $(basename "$P_KERNEL") -> $REPO/xnu/patches/"
+        if [[ "$WITH_PERF_NET" -eq 1 ]]; then
+            for p in "${P_EXTRA_KERNEL[@]}"; do
+                cp -f "$p" "$REPO/xnu/patches/"
+                echo "Staged $(basename "$p") -> $REPO/xnu/patches/"
+            done
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
+            echo "0233 userspace/Mesa patch already applied."
+        else
+            git -C "$REPO" apply "$P_USER"
+            echo "Applied $(basename "$P_USER") to $REPO"
+        fi
+        echo "Done! Next: push to your fork and run GitHub Actions:"
+        echo "  1) Workflow 'xnu' with userspace_only=false  (builds patched kernel.development.santoni)"
+        echo "  2) Workflow 'xnu' with userspace_only=gles   (builds libsantoni-eagl.dylib + libsantoni-ui-loader.dylib)"
+        ;;
+    revert)
+        rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL")"
+        for p in "${P_EXTRA_KERNEL[@]}"; do
+            rm -f "$REPO/xnu/patches/$(basename "$p")"
+        done
+        if [[ "$WITH_GOODIX" -eq 1 ]]; then
+            rm -f "$REPO/xnu/patches/$(basename "$P_GOODIX")"
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
+            git -C "$REPO" apply --reverse "$P_USER"
+            echo "Reverted $(basename "$P_USER")"
+        fi
+        echo "Reverted ugg patches from $REPO"
+        ;;
+esac
