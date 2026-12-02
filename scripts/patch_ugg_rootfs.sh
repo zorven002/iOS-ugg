@@ -64,6 +64,35 @@ sentinel = os.path.join(root, "private/var/datamigrator/migrate")
 if os.path.exists(sentinel):
     os.remove(sentinel)
 print("Seeded com.apple.migration.plist (LastSystemVersion=20H392)")
+
+# 2b. Seed com.apple.purplebuddy.plist to auto-skip Apple Setup (Setup.app)
+for pb_dir, uid in (
+    (os.path.join(root, "private/var/mobile/Library/Preferences"), 501),
+    (os.path.join(root, "private/var/root/Library/Preferences"), 0),
+):
+    os.makedirs(pb_dir, exist_ok=True)
+    os.chown(pb_dir, uid, uid)
+    pb = os.path.join(pb_dir, "com.apple.purplebuddy.plist")
+    pdata = plistlib.load(open(pb, "rb")) if os.path.exists(pb) else {}
+    pdata["SetupDone"] = True
+    pdata["SetupFinishedAllSteps"] = True
+    pdata["SetupVersion"] = 19
+    pdata["SetupLastExit"] = "20H392"
+    pdata["UserChoseLanguage"] = True
+    with open(pb, "wb") as f:
+        plistlib.dump(pdata, f, fmt=plistlib.FMT_BINARY)
+    os.chown(pb, uid, uid)
+    os.chmod(pb, 0o600)
+print("Seeded com.apple.purplebuddy.plist (SetupDone=True)")
+
+# 2c. Ensure MobileGestalt cache directory is writable so MobileGestaltHelper can regenerate it cleanly
+mg_dir = os.path.join(
+    root,
+    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
+)
+os.makedirs(mg_dir, exist_ok=True)
+os.chmod(mg_dir, 0o777)
+print("Ensured mobilegestaltcache/Library/Caches writable (0777):", os.listdir(mg_dir))
 PYEOF
 
 if [[ "$DO_WALLPAPERS" -eq 1 ]]; then

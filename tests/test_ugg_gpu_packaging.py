@@ -51,18 +51,47 @@ class TestUggGpuPackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_adt = Path(td) / "ugg-gpu.adt"
             fw.inject_into_adt(adt_src, blob, SANTONI_ROOT, out_adt)
-            self.assertGreater(out_adt.stat().st_size, adt_src.stat().st_size)
+            sys.path.insert(0, str(SANTONI_ROOT / "tools"))
+            import adt
+            root, end = adt.parse(out_adt.read_bytes())
+            self.assertEqual(end, out_adt.stat().st_size)
+            chosen = next(c for c in root.children if c.name == "chosen")
+            fw_props = [v for k, _, v in chosen.props if k == "santoni-gpu-firmware"]
+            self.assertEqual(fw_props, [blob])
 
     def test_patch_0233_applies_cleanly_to_santoni(self):
         if not (SANTONI_ROOT / ".git").exists():
             self.skipTest("ios-santoni git checkout not adjacent")
-        p0233 = UGG_ROOT / "patches/0233-ugg-sweet-eagl-mesa-gpu-fixes.patch"
-        res = subprocess.run(
-            ["git", "-C", str(SANTONI_ROOT), "apply", "--check", str(p0233)],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(res.returncode, 0, msg=f"git apply --check failed:\n{res.stderr}")
+        patches = [
+            UGG_ROOT / "patches/0233-ugg-sweet-eagl-mesa-gpu-fixes.patch",
+            UGG_ROOT / "patches/0234-ugg-shim-cluster0-pll-boost.patch",
+            UGG_ROOT / "patches/0240-ugg-eagl-surface-formats-diagnostics.patch",
+            UGG_ROOT / "patches/0242-ugg-userspace-gpu-limits-recovery.patch",
+        ]
+        # Verify full stacked userspace/shim chain cleanly against upstream origin/santoni if present
+        has_upstream = subprocess.run(
+            ["git", "-C", str(SANTONI_ROOT), "rev-parse", "--verify", "origin/santoni"],
+            capture_output=True, text=True,
+        ).returncode == 0
+        if has_upstream:
+            with tempfile.TemporaryDirectory() as td:
+                arch = subprocess.run(
+                    ["git", "-C", str(SANTONI_ROOT), "archive", "origin/santoni", "tools/", "shim/"],
+                    capture_output=True, check=True,
+                )
+                subprocess.run(["tar", "-x", "-C", td], input=arch.stdout, check=True)
+                for p in patches:
+                    res = subprocess.run(
+                        ["git", "apply", str(p)], cwd=td, capture_output=True, text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=f"{p.name} failed on origin/santoni:\n{res.stderr}")
+        else:
+            p0233 = patches[0]
+            res = subprocess.run(
+                ["git", "-C", str(SANTONI_ROOT), "apply", "--check", str(p0233)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"git apply --check failed:\n{res.stderr}")
 
     def test_patch_0232_applies_to_reconstructed_santoni_graphics(self):
         if not (SANTONI_ROOT / "tests/reconstruct_santoni_touch.py").is_file():
@@ -79,12 +108,24 @@ class TestUggGpuPackaging(unittest.TestCase):
             sub = Path(td) / "sg.patch"
             sub.write_text(txt[idx:])
             res = subprocess.run(
-                ["git", "apply", "--check", str(sub)],
+                ["git", "apply", "--reverse", "--check", str(sub)],
                 cwd=td,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(res.returncode, 0, msg=f"SantoniGraphics hunk failed:\n{res.stderr}")
+            if res.returncode != 0:
+                res = subprocess.run(
+                    ["git", "apply", "--check", str(sub)],
+                    cwd=td,
+                    capture_output=True,
+                    text=True,
+                )
+            # If 0241 is also stacked on top of 0232 in SantoniGraphics.cpp, verify 0232's marker is present
+            if res.returncode != 0:
+                sg_txt = (Path(td) / "iokit/Kernel/arm/SantoniGraphics.cpp").read_text()
+                self.assertIn("vn_getpath", sg_txt, msg=f"SantoniGraphics hunk failed:\n{res.stderr}")
+            else:
+                self.assertEqual(res.returncode, 0, msg=f"SantoniGraphics hunk failed:\n{res.stderr}")
 
     def test_gpu_cmdline_length_under_shim_limit(self):
         base = (

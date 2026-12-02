@@ -19,6 +19,19 @@ Auditing `ios-santoni` (`531aeac`) against the working Adreno OpenGL ES stack in
 
 ---
 
+## v24–v35 Live Hardware Breakthroughs (`0239`–`0242`)
+
+After initial EAGL bring-up, live testing on `xiaomi,ugg` resolved all remaining QuartzCore rendering, memory-pool, color, and clock bottlenecks (**9,900+ frames / 14,616 submits** with **zero errors and zero crashes**):
+
+| Patch | Area | Key Changes |
+|---|---|---|
+| `0239-ugg-gpu-quartzcore-raster.patch` | Kernel PM4 / IR3 / Raster / Descriptors | QuartzCore flush-only `0x46`, GLES 2+3 raster & ASTC `0xc1..0xce` formats, IR3 `FLUT` / `swz` 2-beat / `SAM` WAR / `mad` late-read & `end` pending fixes, companion BO snapshots, same-BO backdrop blur |
+| `0240-ugg-eagl-surface-formats-diagnostics.patch` | Userspace EAGL / Shaders | `A008` / `LA08` / `RGhA` IOSurface formats, EAGL cross-thread context migration, QuartzCore shader & GLES2/3 uniform/slot compatibility |
+| `0241-ugg-gpu-pool-limits-reopen.patch` | Kernel GPU Clocks, Pool & Performance | **`GPLL3` Adreno 505 clock boost** from `19.2 MHz` XO → **451.2 MHz** (`L=47`, tunable via `santonigpu_mhz=`), **112 MiB** graphics pool, **512 BOs / 160 IBs** (eliminates Control Center `-7 E2BIG`), persistent 8 MiB snapshot pool, deferred single SMMU TLB flush, kernel stack-safety (`< 760 B` combined), clean session reopen & 60 Hz VSync pacing |
+| `0242-ugg-userspace-gpu-limits-recovery.patch` | Userspace Mesa / Freedreno / EAGL | Pooled mirror BOs, NEON surface staging, `SKIP_CLEAN` dirty tracking (fixes pink icons without full cache storms), 160-IB / 512-BO client limits, fast EAGL/Mesa cache & OOM recovery |
+
+---
+
 ## Step-by-Step Hardware Bring-Up Ladder
 
 ### Stage 0: Extract Adreno 505 Microcode from Your Phone (`ugg`)
@@ -97,14 +110,14 @@ SANTONI GPU: RENDER RESULT pass=1 phase=12 error=0 submitted=2 completed=2 ... p
    ```
    This installs both dylibs under `/usr/local/lib/santoni-gpu-ui/<sha256>/`, creates `/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib` (used by patch `0232` for SpringBoard CoreImage CPU injection), and backs up `com.apple.backboardd.plist` to `.ugg-cpu.orig` before adding `DYLD_INSERT_LIBRARIES`.
 2. Sync the delta to `userdata` with `scripts/sync_userdata_diff.py`.
-3. Pack and RAM-boot the renderer image:
+3. Pack and RAM-boot the renderer image (**8 cores, 1 GiB RAM, 60 Hz, 451 MHz GPLL3 default**):
    ```bash
    bash scripts/pack_ugg_boot.sh \
      --repo ../ios-santoni \
      --dtb ../ugg-pristine.dtb \
      --kernel /path/to/patched/kernel.development.santoni \
      --out ../ugg-ios-boot-gpu-gles.img \
-     --cpus 4 --log --gpu-mode 3 --gpu-renderer --gpu-fw ./ugg-gpu-fw
+     --cpus 8 --mem-mb 1024 --hz 60 --log --gpu-mode 3 --gpu-renderer --gpu-fw ./ugg-gpu-fw
    fastboot boot ../ugg-ios-boot-gpu-gles.img
    ```
 4. **Instant Rollback to CPU Rendering:**

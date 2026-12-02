@@ -32,7 +32,12 @@ done
 
 P_GOODIX="$UGG_ROOT/patches/0231-ugg-goodix-gt9xx-touch.patch"
 P_KERNEL="$UGG_ROOT/patches/0232-ugg-gpu-springboard-coreimage-dyld.patch"
+P_KERNEL_RASTER="$UGG_ROOT/patches/0239-ugg-gpu-quartzcore-raster.patch"
+P_KERNEL_POOL="$UGG_ROOT/patches/0241-ugg-gpu-pool-limits-reopen.patch"
+P_SHIM="$UGG_ROOT/patches/0234-ugg-shim-cluster0-pll-boost.patch"
 P_USER="$UGG_ROOT/patches/0233-ugg-sweet-eagl-mesa-gpu-fixes.patch"
+P_USER_EAGL="$UGG_ROOT/patches/0240-ugg-eagl-surface-formats-diagnostics.patch"
+P_USER_POOL="$UGG_ROOT/patches/0242-ugg-userspace-gpu-limits-recovery.patch"
 P_EXTRA_KERNEL=(
     "$UGG_ROOT/patches/0235-ugg-ram-gpu-dma-ceiling.patch"
     "$UGG_ROOT/patches/0236-ugg-emmc-50mhz-hs.patch"
@@ -42,11 +47,27 @@ P_EXTRA_KERNEL=(
 
 case "$MODE" in
     check)
-        echo "== Checking 0233 userspace/Mesa patch against $REPO =="
-        git -C "$REPO" apply --check "$P_USER"
-        echo "OK: 0233 applies cleanly."
+        echo "== Checking 0233/0234/0240/0242 userspace/shim patches against $REPO =="
+        if ! git -C "$REPO" apply --reverse --check "$P_SHIM" 2>/dev/null; then
+            git -C "$REPO" apply --check "$P_SHIM"
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_USER_POOL" 2>/dev/null; then
+            echo "OK: 0233->0240->0242 userspace stack already applied."
+        elif git -C "$REPO" apply --reverse --check "$P_USER_EAGL" 2>/dev/null; then
+            git -C "$REPO" apply --check "$P_USER_POOL"
+            echo "OK: 0233->0240 applied and 0242 applies cleanly."
+        elif git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
+            git -C "$REPO" apply --check "$P_USER_EAGL"
+            echo "OK: 0233 applied and 0240 applies cleanly."
+        else
+            git -C "$REPO" apply --check "$P_USER"
+            echo "OK: 0233 applies cleanly to base tree."
+        fi
+        echo "OK: 0233/0234/0240/0242 check cleanly."
         echo "== Checking kernel patches present =="
         test -s "$P_KERNEL" && echo "OK: $(basename "$P_KERNEL") present."
+        test -s "$P_KERNEL_RASTER" && echo "OK: $(basename "$P_KERNEL_RASTER") present."
+        test -s "$P_KERNEL_POOL" && echo "OK: $(basename "$P_KERNEL_POOL") present."
         for p in "${P_EXTRA_KERNEL[@]}"; do
             test -s "$p" && echo "OK: $(basename "$p") present."
         done
@@ -58,17 +79,39 @@ case "$MODE" in
         fi
         cp -f "$P_KERNEL" "$REPO/xnu/patches/"
         echo "Staged $(basename "$P_KERNEL") -> $REPO/xnu/patches/"
+        cp -f "$P_KERNEL_RASTER" "$REPO/xnu/patches/"
+        echo "Staged $(basename "$P_KERNEL_RASTER") -> $REPO/xnu/patches/"
+        cp -f "$P_KERNEL_POOL" "$REPO/xnu/patches/"
+        echo "Staged $(basename "$P_KERNEL_POOL") -> $REPO/xnu/patches/"
         if [[ "$WITH_PERF_NET" -eq 1 ]]; then
             for p in "${P_EXTRA_KERNEL[@]}"; do
                 cp -f "$p" "$REPO/xnu/patches/"
                 echo "Staged $(basename "$p") -> $REPO/xnu/patches/"
             done
+            if git -C "$REPO" apply --reverse --check "$P_SHIM" 2>/dev/null; then
+                echo "0234 shim PLL boost patch already applied."
+            else
+                git -C "$REPO" apply "$P_SHIM"
+                echo "Applied $(basename "$P_SHIM") to $REPO"
+            fi
         fi
-        if git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
-            echo "0233 userspace/Mesa patch already applied."
+        if git -C "$REPO" apply --reverse --check "$P_USER_POOL" 2>/dev/null; then
+            echo "0233+0240+0242 userspace/Mesa GPU stack already applied."
         else
-            git -C "$REPO" apply "$P_USER"
-            echo "Applied $(basename "$P_USER") to $REPO"
+            if git -C "$REPO" apply --reverse --check "$P_USER_EAGL" 2>/dev/null; then
+                echo "0233+0240 already applied."
+            else
+                if git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
+                    echo "0233 userspace/Mesa patch already applied."
+                else
+                    git -C "$REPO" apply "$P_USER"
+                    echo "Applied $(basename "$P_USER") to $REPO"
+                fi
+                git -C "$REPO" apply "$P_USER_EAGL"
+                echo "Applied $(basename "$P_USER_EAGL") to $REPO"
+            fi
+            git -C "$REPO" apply "$P_USER_POOL"
+            echo "Applied $(basename "$P_USER_POOL") to $REPO"
         fi
         echo "Done! Next: push to your fork and run GitHub Actions:"
         echo "  1) Workflow 'xnu' with userspace_only=false  (builds patched kernel.development.santoni)"
@@ -76,11 +119,25 @@ case "$MODE" in
         ;;
     revert)
         rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL")"
+        rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL_RASTER")"
+        rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL_POOL")"
         for p in "${P_EXTRA_KERNEL[@]}"; do
             rm -f "$REPO/xnu/patches/$(basename "$p")"
         done
         if [[ "$WITH_GOODIX" -eq 1 ]]; then
             rm -f "$REPO/xnu/patches/$(basename "$P_GOODIX")"
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_USER_POOL" 2>/dev/null; then
+            git -C "$REPO" apply --reverse "$P_USER_POOL"
+            echo "Reverted $(basename "$P_USER_POOL")"
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_USER_EAGL" 2>/dev/null; then
+            git -C "$REPO" apply --reverse "$P_USER_EAGL"
+            echo "Reverted $(basename "$P_USER_EAGL")"
+        fi
+        if git -C "$REPO" apply --reverse --check "$P_SHIM" 2>/dev/null; then
+            git -C "$REPO" apply --reverse "$P_SHIM"
+            echo "Reverted $(basename "$P_SHIM")"
         fi
         if git -C "$REPO" apply --reverse --check "$P_USER" 2>/dev/null; then
             git -C "$REPO" apply --reverse "$P_USER"

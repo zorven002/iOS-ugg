@@ -22,21 +22,31 @@ class TestUggFeaturePatches(unittest.TestCase):
     def test_0235_gpu_dma_ceiling_applies_cleanly(self):
         p = UGG_ROOT / "patches/0235-ugg-ram-gpu-dma-ceiling.patch"
         with tempfile.TemporaryDirectory() as td:
-            self._reconstruct(td, ("bsd/dev/santoni_gpu_core.h",))
-            res = subprocess.run(["git", "apply", "--check", str(p)], cwd=td, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            subprocess.run(["git", "apply", str(p)], cwd=td, check=True)
-            hdr = (Path(td) / "bsd/dev/santoni_gpu_core.h").read_text()
+            self._reconstruct(td, ("bsd/dev/santoni_gpu_core.h", "bsd/dev/santoni_gpu.c"))
+            hdr_path = Path(td) / "bsd/dev/santoni_gpu_core.h"
+            if "#define SGPU_DMA_END 0x100000000ull" in hdr_path.read_text():
+                res = subprocess.run(["git", "apply", "--reverse", "--check", str(p)], cwd=td, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+            else:
+                res = subprocess.run(["git", "apply", "--check", str(p)], cwd=td, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                subprocess.run(["git", "apply", str(p)], cwd=td, check=True)
+            hdr = hdr_path.read_text()
             self.assertIn("#define SGPU_DMA_END 0x100000000ull", hdr)
 
     def test_0236_emmc_50mhz_applies_cleanly(self):
         p = UGG_ROOT / "patches/0236-ugg-emmc-50mhz-hs.patch"
         with tempfile.TemporaryDirectory() as td:
             self._reconstruct(td, ("bsd/dev/santoni_sdhci.c",))
-            res = subprocess.run(["git", "apply", "--check", str(p)], cwd=td, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            subprocess.run(["git", "apply", str(p)], cwd=td, check=True)
-            src = (Path(td) / "bsd/dev/santoni_sdhci.c").read_text()
+            src_path = Path(td) / "bsd/dev/santoni_sdhci.c"
+            if "SANTONI_GCC_RATE_50M" in src_path.read_text():
+                res = subprocess.run(["git", "apply", "--reverse", "--check", str(p)], cwd=td, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+            else:
+                res = subprocess.run(["git", "apply", "--check", str(p)], cwd=td, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                subprocess.run(["git", "apply", str(p)], cwd=td, check=True)
+            src = src_path.read_text()
             self.assertIn('SANTONI_GCC_RATE_50M', src)
             self.assertIn('0x011fu', src)
             self.assertIn('falling back to 25 MHz', src)

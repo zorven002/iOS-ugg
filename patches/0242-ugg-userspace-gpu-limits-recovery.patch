@@ -1,0 +1,1504 @@
+diff --git a/tools/generate_santoni_gl_dispatch.py b/tools/generate_santoni_gl_dispatch.py
+index 8c032bb..998c552 100644
+--- a/tools/generate_santoni_gl_dispatch.py
++++ b/tools/generate_santoni_gl_dispatch.py
+@@ -33,7 +33,7 @@ PRIVATE_PROTOTYPES={
+ SPECIAL={name:'sgfx_ui_'+name[2:] for name in (
+     'glDeleteObjectARB','glGetObjectParameterivARB','glGetInfoLogARB','glGetAttachedObjectsARB',
+     'glGetHandleARB','glFlush','glFinish','glFinishObjectAPPLE','glTestObjectAPPLE',
+-    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glTexParameteri',
++    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glCompressedTexImage2D','glTexParameteri',
+     'glFramebufferTexture2DEXT','glBindFramebufferEXT','glShaderSourceARB','glLinkProgramARB',
+     'glDrawArrays','glDrawElements','glDrawArraysInstanced','glDrawElementsInstanced',
+     'glClear','glClearBufferiv','glClearBufferuiv','glClearBufferfv','glClearBufferfi',
+diff --git a/tools/santoni-graphics/client.c b/tools/santoni-graphics/client.c
+index 649f1a5..0dd6e72 100644
+--- a/tools/santoni-graphics/client.c
++++ b/tools/santoni-graphics/client.c
+@@ -1,7 +1,7 @@
+ #include "client.h"
+ #include <limits.h>
+ #include <string.h>
+-_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==336,"graphics submit wire ABI must remain pointer-free v1");
++_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==3984,"graphics submit wire ABI must remain pointer-free v1");
+ static bool live(const struct sgfx_client *c)
+ {return c && c->initialized && !c->failed && !c->closed;}
+ static bool failed(struct sgfx_client *c) {c->failed=true;return false;}
+@@ -31,7 +31,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
+     unsigned slot=0;while(slot<SGPU_GRAPHICS_UAPI_HANDLES && c->bo[slot].handle)slot++;
+     if(slot==SGPU_GRAPHICS_UAPI_HANDLES)return NULL;
+     uint64_t input[2]={bytes,flags},output[4]={};
+-    if(!call(c,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
++    if(!c->transport.call(c->transport.context,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
+     uint64_t page=c->info[1],rounded=((uint64_t)bytes+page-1)&~(page-1);
+     if(!output[0] || output[0]>UINT32_MAX || lookup(c,(uint32_t)output[0]) || output[3]!=output[0] ||
+         output[2]!=bytes || output[1]<c->info[4]+page || output[1]>c->info[4]+c->info[5]-rounded-page ||
+@@ -41,7 +41,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
+         if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
+     }
+     /* Preserve the kernel lease before a failed/malformed mapping response. */
+-    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,NULL};
++    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,NULL,true};
+     uint64_t length=0;
+     if(!c->transport.map(c->transport.context,bo->handle,&bo->cpu,&length) || !bo->cpu ||
+         ((uintptr_t)bo->cpu&(page-1)) || length!=rounded || (uintptr_t)bo->cpu>UINTPTR_MAX-rounded) {
+@@ -63,6 +63,12 @@ bool sgfx_cpu_prep(struct sgfx_client *c,uint32_t handle)
+     if(c->submitted!=c->completed && !sgfx_wait(c,c->submitted))return false;
+     uint64_t input=handle;return call(c,SG_GFX_CPU_PREP,&input,1,NULL,0,NULL,0);
+ }
++void sgfx_mark_dirty(struct sgfx_client *c,uint32_t handle)
++{
++    if(!live(c))return;
++    struct sgfx_bo *bo=lookup(c,handle&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN);
++    if(bo)bo->cpu_dirty=true;
++}
+ bool sgfx_free(struct sgfx_client *c,uint32_t handle)
+ {
+     if(!live(c))return false;
+@@ -79,20 +85,25 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
+     if(!live(c) || !ibs || !handles || !ni || ni>SGPU_GRAPHICS_UAPI_IBS || !nb ||
+         nb>SGPU_GRAPHICS_UAPI_HANDLES || c->submitted==UINT32_MAX || c->submitted!=c->completed)return 0;
+     for(unsigned i=0;i<nb;i++) {
+-        if(!lookup(c,handles[i]))return 0;
+-        for(unsigned j=0;j<i;j++)if(handles[i]==handles[j])return 0;
++        uint32_t hi=handles[i]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
++        if(!lookup(c,hi))return 0;
++        for(unsigned j=0;j<i;j++)if(hi==(handles[j]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN))return 0;
+     }
+     for(unsigned i=0;i<ni;i++) {
+         struct sgfx_bo *bo=lookup(c,ibs[i].handle);bool listed=false;
+-        for(unsigned j=0;j<nb;j++)if(handles[j]==ibs[i].handle)listed=true;
++        for(unsigned j=0;j<nb;j++)if((handles[j]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN)==ibs[i].handle)listed=true;
+         if(!bo || !listed || bo->bytes>c->info[7] || !ibs[i].bytes || ((ibs[i].offset|ibs[i].bytes)&3) ||
+             ibs[i].offset>bo->bytes || ibs[i].bytes>bo->bytes-ibs[i].offset)return 0;
+     }
+     struct sgpu_graphics_wire_submit wire={0};wire.version=SGPU_GRAPHICS_UAPI_VERSION;wire.ibs=ni;wire.handles=nb;
+     memcpy(wire.ib,ibs,ni*sizeof(*ibs));memcpy(wire.handle,handles,nb*sizeof(*handles));
+     uint64_t output=0;
+-    if(!call(c,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
++    if(!c->transport.call(c->transport.context,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
+     if(output!=c->submitted+1ull) {failed(c);return 0;}
++    for(unsigned i=0;i<nb;i++) {
++        struct sgfx_bo *bo=lookup(c,handles[i]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN);
++        if(bo)bo->cpu_dirty=false;
++    }
+     c->submitted=(uint32_t)output;return c->submitted;
+ }
+ void sgfx_close(struct sgfx_client *c)
+@@ -102,5 +113,6 @@ void sgfx_close(struct sgfx_client *c)
+      * The kernel's close contract independently waits or quarantines backing. */
+     for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].cpu)
+         c->transport.unmap(c->transport.context,c->bo[i].handle,c->bo[i].cpu);
++    memset(c->mirror_pool,0,sizeof(c->mirror_pool));
+     c->transport.close(c->transport.context);c->closed=true;
+ }
+diff --git a/tools/santoni-graphics/client.h b/tools/santoni-graphics/client.h
+index 82fc6c4..d628f1e 100644
+--- a/tools/santoni-graphics/client.h
++++ b/tools/santoni-graphics/client.h
+@@ -14,13 +14,14 @@ struct sgfx_transport {
+     void (*unmap)(void *,uint32_t,uint8_t *);
+     void (*close)(void *);
+ };
+-struct sgfx_bo {uint32_t handle,gpu_va,bytes,flags;uint8_t *cpu;};
++struct sgfx_bo {uint32_t handle,gpu_va,bytes,flags;uint8_t *cpu;bool cpu_dirty;};
+ struct sgfx_client {
+     struct sgfx_transport transport;
+     uint64_t info[10];
+     struct sgfx_bo bo[SGPU_GRAPHICS_UAPI_HANDLES];
+     uint32_t submitted,completed;
+     bool initialized,failed,closed;
++    struct sgfx_bo *mirror_pool[SGPU_GRAPHICS_UAPI_IBS];
+ };
+ bool sgfx_init(struct sgfx_client *,const struct sgfx_transport *);
+ struct sgfx_bo *sgfx_new(struct sgfx_client *,uint32_t,uint32_t);
+@@ -28,5 +29,6 @@ bool sgfx_free(struct sgfx_client *,uint32_t);
+ uint32_t sgfx_submit(struct sgfx_client *,const struct sgpu_graphics_wire_ib *,uint32_t,const uint32_t *,uint32_t);
+ bool sgfx_wait(struct sgfx_client *,uint32_t);
+ bool sgfx_cpu_prep(struct sgfx_client *,uint32_t);
++void sgfx_mark_dirty(struct sgfx_client *,uint32_t);
+ void sgfx_close(struct sgfx_client *);
+ #endif
+diff --git a/tools/santoni-graphics/commands.c b/tools/santoni-graphics/commands.c
+index 1ccfe5d..39528d6 100644
+--- a/tools/santoni-graphics/commands.c
++++ b/tools/santoni-graphics/commands.c
+@@ -2,7 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #define CMD_DEPTH 8u
+-#define CMD_NODES 512u
++#define CMD_NODES 4096u
+ struct command_copy {
+     struct sgfx_bo *source,*mirror;
+     uint32_t *words;
+@@ -257,14 +257,32 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
+     }
+     result->command_buffers=w->copy_count;result->roots=count;
+     for(unsigned i=0;i<w->copy_count;i++) {
+-        w->copy[i].mirror=sgfx_new(c,w->copy[i].mirror_bytes,SGFX_READ);
+-        if(!w->copy[i].mirror) {command_fail(w,SGFX_CMD_IO);goto done;}
+-        ids[nh+i]=w->copy[i].mirror->handle;
++        struct sgfx_bo *m=c->mirror_pool[i];
++        if(m && m->bytes<w->copy[i].mirror_bytes) {
++            if(!sgfx_free(c,m->handle)) {command_fail(w,SGFX_CMD_IO);goto done;}
++            c->mirror_pool[i]=m=NULL;
++        }
++        if(!m) {
++            uint32_t alloc_sz=(w->copy[i].mirror_bytes+4095u)&~4095u;
++            if(alloc_sz>(uint32_t)c->info[7])alloc_sz=(uint32_t)c->info[7];
++            m=sgfx_new(c,alloc_sz,SGFX_READ);
++            if(!m) {command_fail(w,c->failed?SGFX_CMD_IO:SGFX_CMD_MEMORY);goto done;}
++            c->mirror_pool[i]=m;
++        }
++        w->copy[i].mirror=m;
++        ids[nh+i]=m->handle;
+     }
+     for(unsigned i=0;i<w->relocs;i++)*w->reloc[i].low=(w->copy[w->reloc[i].copy].mirror->gpu_va+w->reloc[i].offset)|w->reloc[i].flags;
+-    for(unsigned i=0;i<w->copy_count;i++)memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
++    for(unsigned i=0;i<w->copy_count;i++) {
++        memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
++        w->copy[i].mirror->cpu_dirty=true;
++    }
+     for(unsigned i=0;i<nr;i++)output[i]=(struct sgpu_graphics_wire_ib){w->copy[root_copy[i]].mirror->handle,input[i].offset,input[i].bytes};
+     for(unsigned i=nr;i<count;i++)output[i].handle=w->copy[output[i].handle].mirror->handle;
++    for(unsigned i=0;i<nh;i++) {
++        struct sgfx_bo *b=command_bo(w,ids[i]);
++        if(b && b->bytes>(256u*1024u) && !b->cpu_dirty)ids[i]|=SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
++    }
+     result->sequence=seq=sgfx_submit(c,output,count,ids,nh+w->copy_count);
+     if(!seq) {command_fail(w,SGFX_CMD_IO);goto done;}
+     result->submitted=true;
+@@ -272,9 +290,7 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
+     result->completed=true;
+ done:
+     for(unsigned i=0;i<w->copy_count;i++) {
+-        if(w->copy[i].mirror && !c->failed && !c->closed && c->submitted==c->completed)
+-            if(!sgfx_free(c,w->copy[i].mirror->handle))command_fail(w,SGFX_CMD_IO);
+-        free(w->copy[i].words); /* CPU heap was never GPU mapped */
++        free(w->copy[i].words); /* mirror BOs stay pooled in c->mirror_pool[] */
+     }
+     free(w);return result->error?0:seq;
+ }
+diff --git a/tools/santoni-graphics/drm.c b/tools/santoni-graphics/drm.c
+index 87308a3..466ab6b 100644
+--- a/tools/santoni-graphics/drm.c
++++ b/tools/santoni-graphics/drm.c
+@@ -73,7 +73,9 @@ void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
+     if(live(fd) && length)for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++) {
+         const struct sgfx_bo *b=&client.bo[i];
+         if(b->handle && offset==(uint64_t)b->handle<<32 && length<=b->bytes) {
+-            p=sgfx_msm_map(&client,offset);break;
++            p=sgfx_msm_map(&client,offset);
++            if(p)sgfx_mark_dirty(&client,b->handle);
++            break;
+         }
+     }
+     if(!p)errno=live(fd)?EINVAL:EBADF;
+@@ -81,6 +83,12 @@ void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
+ }
+ void sgfx_drm_bo_unmap(void *p,size_t length)
+ {(void)p;(void)length;} /* The managed CPU alias belongs to GEM_CLOSE/last close. */
++void sgfx_drm_bo_mark_dirty(int fd,uint32_t handle)
++{
++    pthread_mutex_lock(&lock);
++    if(live(fd))sgfx_mark_dirty(&client,handle);
++    pthread_mutex_unlock(&lock);
++}
+ int drmOpenWithType(const char *name,const char *busid,int type)
+ {
+     if(!name || strcmp(name,"msm") || busid || type!=DRM_NODE_RENDER)return result(-EINVAL);
+diff --git a/tools/santoni-graphics/mesa-ios.patch b/tools/santoni-graphics/mesa-ios.patch
+index 6307dfb..aef00e0 100644
+--- a/tools/santoni-graphics/mesa-ios.patch
++++ b/tools/santoni-graphics/mesa-ios.patch
+@@ -1,5 +1,5 @@
+ diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+-index 1f99f36..ad6f547 100644
++index 1f99f36..393c3b2 100644
+ --- a/src/freedreno/drm/freedreno_bo.c
+ +++ b/src/freedreno/drm/freedreno_bo.c
+ @@ -12,6 +12,13 @@
+@@ -33,11 +33,47 @@ index 1f99f36..ad6f547 100644
+     if (!bo)
+        return NULL;
+  
++@@ -633,6 +650,10 @@ __fd_bo_map(struct fd_bo *bo)
++          bo->map = NULL;
++       }
++    }
+++#ifdef SANTONI_GFX_MESA
+++   if (bo->map)
+++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
+++#endif
++ 
++    return bo->map;
++ }
++@@ -680,11 +701,24 @@ fd_bo_prefer_upload(struct fd_bo *bo, unsigned len)
++ }
++ 
++ /* a bit odd to take the pipe as an arg, but it's a, umm, quirk of kgsl.. */
+++#ifdef SANTONI_GFX_MESA
+++void
+++fd_bo_mark_dirty(struct fd_bo *bo)
+++{
+++   if (bo)
+++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
+++}
+++#endif
+++
++ int
++ fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
++ {
++    enum fd_bo_state state = fd_bo_state(bo);
++ 
+++#ifdef SANTONI_GFX_MESA
+++   if (op & FD_BO_PREP_WRITE)
+++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
+++#endif
++    if (state == FD_BO_STATE_IDLE)
++       return 0;
++ 
+ diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+-index a656267..b5f2ca5 100644
++index a656267..c2feada 100644
+ --- a/src/freedreno/drm/freedreno_bo_cache.c
+ +++ b/src/freedreno/drm/freedreno_bo_cache.c
+-@@ -19,8 +19,10 @@
++@@ -19,8 +19,12 @@
+     } while (0)
+  
+  static void
+@@ -46,20 +82,24 @@ index a656267..b5f2ca5 100644
+ +                      struct fd_bo *bo)
+  {
+ +   cache->cached_bytes -= bo->size;
+++   if (cache->cached_count)
+++      cache->cached_count--;
+     list_delinit(&bo->node);
+     bucket->count--;
+  }
+-@@ -95,6 +97,9 @@ fd_bo_cache_init(struct fd_bo_cache *cache, int coarse, const char *name)
++@@ -95,6 +99,11 @@ fd_bo_cache_init(struct fd_bo_cache *cache, int coarse, const char *name)
+     unsigned long size, cache_max_size = 64 * 1024 * 1024;
+  
+     cache->name = name;
+ +   cache->cached_bytes = 0;
+-+   /* Tuned for Santoni/ugg 24 MiB wide GPU BO pool (ported from ios-sweet_k6a). */
+-+   cache->cache_limit = (coarse ? 2u : 6u) * 1024u * 1024u;
+++   cache->cached_count = 0;
+++   /* Tuned for Santoni/ugg 120 MiB wide GPU BO pool + 512 handle table. */
+++   cache->cache_limit = (coarse ? 4u : 10u) * 1024u * 1024u;
+++   cache->count_limit = coarse ? 24u : 64u;
+     simple_mtx_init(&cache->lock, mtx_plain);
+  
+     /* OK, so power of two buckets was too wasteful of memory.
+-@@ -127,14 +132,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
++@@ -127,14 +136,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+  {
+     int i, cnt = 0;
+  
+@@ -79,7 +119,7 @@ index a656267..b5f2ca5 100644
+     for (i = 0; i < cache->num_buckets; i++) {
+        struct fd_bo_bucket *bucket = &cache->cache_bucket[i];
+        struct fd_bo *bo;
+-@@ -152,7 +159,7 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
++@@ -152,7 +163,7 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+           }
+  
+           VG_BO_OBTAIN(bo);
+@@ -88,7 +128,7 @@ index a656267..b5f2ca5 100644
+           bucket->expired++;
+           list_addtail(&bo->node, &freelist);
+           fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_NONE);
+-@@ -168,8 +175,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
++@@ -168,8 +179,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+        BO_CACHE_LOG(cache, "cache cleaned %u BOs", cnt);
+        dump_cache_stats(cache);
+     }
+@@ -97,7 +137,7 @@ index a656267..b5f2ca5 100644
+  }
+  
+  static struct fd_bo_bucket *
+-@@ -191,7 +196,8 @@ get_bucket(struct fd_bo_cache *cache, uint32_t size)
++@@ -191,7 +200,8 @@ get_bucket(struct fd_bo_cache *cache, uint32_t size)
+  }
+  
+  static struct fd_bo *
+@@ -107,7 +147,7 @@ index a656267..b5f2ca5 100644
+  {
+     struct fd_bo *bo = NULL;
+  
+-@@ -208,7 +214,7 @@ find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
++@@ -208,7 +218,7 @@ find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
+        }
+        if (entry->alloc_flags == flags) {
+           bo = entry;
+@@ -116,7 +156,7 @@ index a656267..b5f2ca5 100644
+           break;
+        }
+     }
+-@@ -235,7 +241,7 @@ retry:
++@@ -235,7 +245,7 @@ retry:
+     if (bucket) {
+        *size = bucket->size;
+        simple_mtx_lock(&cache->lock);
+@@ -125,12 +165,13 @@ index a656267..b5f2ca5 100644
+        simple_mtx_unlock(&cache->lock);
+        if (bo) {
+           VG_BO_OBTAIN(bo);
+-@@ -280,9 +286,14 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
++@@ -280,9 +290,16 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+        clock_gettime(CLOCK_MONOTONIC, &time);
+  
+        bo->free_time = time.tv_sec;
+ +      simple_mtx_lock(&cache->lock);
+-+      if (bo->size > cache->cache_limit - cache->cached_bytes) {
+++      if (cache->cached_count >= cache->count_limit ||
+++          bo->size > cache->cache_limit - cache->cached_bytes) {
+ +         simple_mtx_unlock(&cache->lock);
+ +         return -1;
+ +      }
+@@ -138,21 +179,10 @@ index a656267..b5f2ca5 100644
+  
+ -      simple_mtx_lock(&cache->lock);
+ +      cache->cached_bytes += bo->size;
+++      cache->cached_count++;
+        list_addtail(&bo->node, &bucket->list);
+        bucket->count++;
+        simple_mtx_unlock(&cache->lock);
+-diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+-index 4354f3c..b65c21c 100644
+---- a/src/freedreno/drm/freedreno_priv.h
+-+++ b/src/freedreno/drm/freedreno_priv.h
+-@@ -113,6 +113,7 @@ struct fd_bo_cache {
+-    simple_mtx_t lock;
+-    struct fd_bo_bucket cache_bucket[14 * 4];
+-    int num_buckets;
+-+   uint32_t cached_bytes, cache_limit;
+-    time_t time;
+- };
+- 
+ diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+ index 5ce05a2..6ac08cb 100644
+ --- a/src/freedreno/drm/freedreno_device.c
+@@ -160,7 +190,7 @@ index 5ce05a2..6ac08cb 100644
+ @@ -19,6 +19,12 @@
+  #include "freedreno_drm_perfetto.h"
+  #include "freedreno_priv.h"
+-
++ 
+ +#ifdef SANTONI_GFX_MESA
+ +#include "santoni_drm.h"
+ +#define os_dupfd_cloexec sgfx_drm_dup
+@@ -170,6 +200,32 @@ index 5ce05a2..6ac08cb 100644
+  struct fd_device *msm_device_new(int fd, drmVersionPtr version);
+  #ifdef HAVE_FREEDRENO_VIRTIO
+  struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
++diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
++index 4cc3391..abc485c 100644
++--- a/src/freedreno/drm/freedreno_drmif.h
+++++ b/src/freedreno/drm/freedreno_drmif.h
++@@ -304,6 +304,9 @@ void *fd_bo_map(struct fd_bo *bo);
++ void fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len);
++ bool fd_bo_prefer_upload(struct fd_bo *bo, unsigned len);
++ int fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op);
+++#ifdef SANTONI_GFX_MESA
+++void fd_bo_mark_dirty(struct fd_bo *bo);
+++#endif
++ bool fd_bo_is_cached(struct fd_bo *bo);
++ void fd_bo_set_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
++ int fd_bo_get_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
++diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
++index 4354f3c..8d41f7c 100644
++--- a/src/freedreno/drm/freedreno_priv.h
+++++ b/src/freedreno/drm/freedreno_priv.h
++@@ -113,6 +113,7 @@ struct fd_bo_cache {
++    simple_mtx_t lock;
++    struct fd_bo_bucket cache_bucket[14 * 4];
++    int num_buckets;
+++   uint32_t cached_bytes, cache_limit, cached_count, count_limit;
++    time_t time;
++ };
++ 
+ diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+ index ffaf6c9..ae3d864 100644
+ --- a/src/freedreno/drm/meson.build
+@@ -177,7 +233,7 @@ index ffaf6c9..ae3d864 100644
+ @@ -62,6 +62,12 @@ if freedreno_kmds.contains('virtio')
+    ]
+  endif
+-
++ 
+ +# msm has no virtio transport dependency (also when built for iOS).
+ +libfreedreno_vdrm_link = []
+ +if freedreno_kmds.contains('virtio')
+@@ -195,24 +251,24 @@ index ffaf6c9..ae3d864 100644
+ +  link_with : libfreedreno_vdrm_link,
+    build_by_default : false,
+  )
+-
++ 
+ diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+-index d2608a1..cf0a9a1 100644
++index d2608a1..58052a3 100644
+ --- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+ +++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+ @@ -41,6 +41,10 @@ flush_submit_list(struct list_head *submit_list)
+     }
+-
++ 
+     struct drm_msm_gem_submit_cmd cmds[nr_cmds];
+ +#ifdef SANTONI_GFX_MESA
+ +   /* nr_relocs == 0 still requires pointer-free reserved fields to be zero. */
+ +   memset(cmds, 0, sizeof(cmds));
+ +#endif
+-
++ 
+     unsigned cmd_idx = 0;
+-
++ 
+ @@ -118,6 +122,13 @@ flush_submit_list(struct list_head *submit_list)
+-
++ 
+     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
+        submit_bos[i].flags = fd_submit->bos[i]->reloc_flags;
+ +#ifdef SANTONI_GFX_MESA
+@@ -225,6 +281,20 @@ index d2608a1..cf0a9a1 100644
+        submit_bos[i].handle = fd_submit->bos[i]->handle;
+        submit_bos[i].presumed = 0;
+     }
++@@ -131,6 +142,13 @@ flush_submit_list(struct list_head *submit_list)
++ 
++    ret = drmCommandWriteRead(pipe->dev->fd, DRM_MSM_GEM_SUBMIT, &req,
++                              sizeof(req));
+++#ifdef SANTONI_GFX_MESA
+++   if (ret == -ENOMEM) {
+++      fd_device_purge(pipe->dev);
+++      ret = drmCommandWriteRead(pipe->dev->fd, DRM_MSM_GEM_SUBMIT, &req,
+++                                sizeof(req));
+++   }
+++#endif
++    if (ret) {
++       ERROR_MSG("submit failed: %d (%s)", ret, strerror(errno));
++       msm_dump_submit(&req);
+ diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+ index 1d35b43..447706b 100644
+ --- a/src/freedreno/ir3/ir3_disk_cache.c
+@@ -239,14 +309,14 @@ index 1d35b43..447706b 100644
+ +#else
+     if (ir3_shader_debug & IR3_DBG_NOCACHE)
+        return;
+-
++ 
+ @@ -46,6 +50,7 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+-
++ 
+     uint64_t driver_flags = ir3_shader_debug_hash_key();
+     compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ +#endif
+  }
+-
++ 
+  void
+ diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+ index 29e1bc4..29e780d 100644
+@@ -255,12 +325,58 @@ index 29e1bc4..29e780d 100644
+ @@ -22,7 +22,7 @@ subdir('ir2')
+  subdir('ir3')
+  subdir('fdl')
+-
++ 
+ -if system_has_kms_drm
+ +if system_has_kms_drm or host_machine.system() == 'darwin'
+    subdir('drm')
+  endif
+-
++ 
++diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
++index a77d083..fba814c 100644
++--- a/src/gallium/drivers/freedreno/freedreno_context.c
+++++ b/src/gallium/drivers/freedreno/freedreno_context.c
++@@ -669,7 +669,15 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
++    pctx->texture_barrier = fd_texture_barrier;
++    pctx->memory_barrier = fd_memory_barrier;
++ 
+++#ifdef SANTONI_GFX_MESA
+++   pctx->stream_uploader = u_upload_create(pctx, 256 * 1024,
+++                                           PIPE_BIND_VERTEX_BUFFER |
+++                                           PIPE_BIND_INDEX_BUFFER |
+++                                           PIPE_BIND_CONSTANT_BUFFER,
+++                                           PIPE_USAGE_STREAM, 0);
+++#else
++    pctx->stream_uploader = u_upload_create_default(pctx);
+++#endif
++    if (!pctx->stream_uploader)
++       goto fail;
++    pctx->const_uploader = pctx->stream_uploader;
++diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
++index 4a1dc73..622e1d8 100644
++--- a/src/gallium/drivers/freedreno/freedreno_resource.c
+++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
++@@ -666,6 +666,10 @@ fd_resource_transfer_flush_region(struct pipe_context *pctx,
++       util_range_add(&rsc->b.b, &rsc->valid_buffer_range,
++                      ptrans->box.x + box->x,
++                      ptrans->box.x + box->x + box->width);
+++#ifdef SANTONI_GFX_MESA
+++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
+++      fd_bo_mark_dirty(rsc->bo);
+++#endif
++ }
++ 
++ static void
++@@ -721,6 +725,10 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
++       fd_bo_upload(rsc->bo, trans->upload_ptr, ptrans->box.x, ptrans->box.width);
++       free(trans->upload_ptr);
++    }
+++#ifdef SANTONI_GFX_MESA
+++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
+++      fd_bo_mark_dirty(rsc->bo);
+++#endif
++ 
++    util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
++                   ptrans->box.x + ptrans->box.width);
+ diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+ index e41699a..24e3ddf 100644
+ --- a/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -272,7 +388,7 @@ index e41699a..24e3ddf 100644
+ +#ifndef SANTONI_GFX_MESA
+  #include <sys/sysinfo.h>
+ +#endif
+-
++ 
+  #include "freedreno_fence.h"
+  #include "freedreno_perfetto.h"
+ @@ -695,6 +697,11 @@ fd_init_screen_caps(struct fd_screen *screen)
+@@ -288,19 +404,19 @@ index e41699a..24e3ddf 100644
+     caps->cull_distance = is_a6xx(screen);
+     caps->shader_stencil_export = is_a6xx(screen);
+ @@ -990,6 +997,9 @@ fd_screen_create(int fd,
+-
++ 
+     if (fd_device_version(dev) >= FD_VERSION_ROBUSTNESS)
+        screen->has_robustness = true;
+ +#ifdef SANTONI_GFX_MESA
+ +   screen->has_robustness = false; /* no DRM reset/context fault query is emulated */
+ +#endif
+-
++ 
+     screen->has_syncobj = fd_has_syncobj(screen->dev);
+-
++ 
+ @@ -1004,9 +1014,15 @@ fd_screen_create(int fd,
+     screen->driconf.dual_color_blend_by_location =
+           driQueryOptionb(config->options, "dual_color_blend_by_location");
+-
++ 
+ +#ifdef SANTONI_GFX_MESA
+ +   uint64_t physical_memory = 0;
+ +   os_get_total_physical_memory(&physical_memory);
+@@ -310,7 +426,7 @@ index e41699a..24e3ddf 100644
+     sysinfo(&si);
+     screen->ram_size = si.totalram;
+ +#endif
+-
++ 
+     DBG("Pipe Info:");
+     DBG(" GPU-id:          %s", fd_dev_name(screen->dev_id));
+ diff --git a/src/gallium/drivers/freedreno/freedreno_util.h b/src/gallium/drivers/freedreno/freedreno_util.h
+@@ -327,7 +443,7 @@ index 543e4dd..cade78a 100644
+ +#else
+ +#define FD_DBG_TASK_ID ((pid_t)syscall(SYS_gettid))
+ +#endif
+-
++ 
+  #define DBG(fmt, ...)                                                          \
+     do {                                                                        \
+        if (FD_DBG(MSGS))                                                        \
+@@ -351,27 +467,26 @@ index bad823e..e3ed0fb 100644
+  	return u_pipe_screen_lookup_or_create(fd, config, ro, fd_screen_create);
+ +#endif
+  }
+-
++ 
+  /**
+ diff --git a/src/mesa/main/dlist.c b/src/mesa/main/dlist.c
++index d120866..cc63204 100644
+ --- a/src/mesa/main/dlist.c
+ +++ b/src/mesa/main/dlist.c
+-@@ -5929,11 +5929,14 @@
++@@ -5929,11 +5929,14 @@ save_Attr64bit(struct gl_context *ctx, unsigned attr, unsigned size,
+        if (size >= 4) ASSIGN_UINT64_TO_NODES(n, 8, w);
+     }
+-
++ 
+ +   /* Allocation failure must not make the current-value copy dereference
+ +    * the missing display-list node. Match the 32-bit path: supplied values
+ +    * still update current state and the optional immediate execution. */
+ +   uint64_t v[] = {x, y, z, w};
+     ctx->ListState.ActiveAttribSize[index] = size;
+ -   memcpy(ctx->ListState.CurrentAttrib[index], &n[2], size * sizeof(uint64_t));
+--
+--   if (ctx->ExecuteFlag) {
+--      uint64_t v[] = {x, y, z, w};
+ +   memcpy(ctx->ListState.CurrentAttrib[index], v, size * sizeof(uint64_t));
+-+
+-+   if (ctx->ExecuteFlag) {
++ 
++    if (ctx->ExecuteFlag) {
++-      uint64_t v[] = {x, y, z, w};
+        if (type == GL_DOUBLE) {
+           if (size == 4)
+              CALL_VertexAttribL4dv(ctx->Dispatch.Exec, (attr, (GLdouble*)v));
+diff --git a/tools/santoni-graphics/msm.c b/tools/santoni-graphics/msm.c
+index 3616db9..7993e31 100644
+--- a/tools/santoni-graphics/msm.c
++++ b/tools/santoni-graphics/msm.c
+@@ -72,12 +72,15 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
+         struct drm_msm_gem_cpu_prep *p=data;
+         if(!msm_bo(c,p->handle) || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
+         if((p->op&MSM_PREP_NOSYNC) && c->submitted!=c->completed)return -EBUSY;
++        if(p->op&MSM_PREP_WRITE)sgfx_mark_dirty(c,p->handle);
+         return sgfx_cpu_prep(c,p->handle)?0:-EIO;
+     }
+     case DRM_MSM_GEM_CPU_FINI: {
+         if(size!=sizeof(struct drm_msm_gem_cpu_fini))return -EINVAL;
+         struct drm_msm_gem_cpu_fini *p=data;
+-        return msm_bo(c,p->handle)?0:-EINVAL; /* kernel submit cleans every listed BO */
++        if(!msm_bo(c,p->handle))return -EINVAL;
++        sgfx_mark_dirty(c,p->handle);
++        return 0;
+     }
+     case DRM_MSM_GEM_MADVISE: {
+         if(size!=sizeof(struct drm_msm_gem_madvise))return -EINVAL;
+@@ -132,7 +135,7 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
+         if(!nr)return -EINVAL;
+         struct sgfx_command_result result;
+         uint32_t sequence=sgfx_submit_commands(c,roots,nr,handles,p->nr_bos,&result);
+-        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
++        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_MEMORY?-ENOMEM:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
+         p->fence=sequence;return 0;
+     }
+     default:return -EOPNOTSUPP;
+diff --git a/tools/santoni-graphics/santoni_drm.h b/tools/santoni-graphics/santoni_drm.h
+index 67d8ef8..9b54c24 100644
+--- a/tools/santoni-graphics/santoni_drm.h
++++ b/tools/santoni-graphics/santoni_drm.h
+@@ -14,6 +14,7 @@ int sgfx_drm_dup(int);
+ int sgfx_drm_close(int);
+ void *sgfx_drm_bo_map(int,uint64_t,size_t);
+ void sgfx_drm_bo_unmap(void *,size_t);
++void sgfx_drm_bo_mark_dirty(int,uint32_t);
+ bool sgfx_drm_status(int,uint32_t *,uint32_t *);
+ bool sgfx_ios_connect(struct sgfx_transport *);
+ bool sgfx_ios_connect_renderer(struct sgfx_transport *);
+diff --git a/tools/santoni-graphics/ui_backend.h b/tools/santoni-graphics/ui_backend.h
+index ae091cd..9f14705 100644
+--- a/tools/santoni-graphics/ui_backend.h
++++ b/tools/santoni-graphics/ui_backend.h
+@@ -11,15 +11,21 @@ struct sgfx_ui_shader_record {uint32_t name;char sampler[SGFX_UI_SHADER_NAME];
+     unsigned rect_count;char rect_samplers[SGFX_UI_RECT_SAMPLERS][SGFX_UI_SHADER_NAME];};
+ struct sgfx_ui_program_record {uint32_t name;int32_t scale,sampler;
+     unsigned rect_count;int32_t scales[SGFX_UI_RECT_SAMPLERS],samplers[SGFX_UI_RECT_SAMPLERS];};
++struct sgfx_ui_fbo_cache {uint32_t fbo,color_tex;bool is_tex;};
+ struct sgfx_ui_mesa_group {
+     pthread_mutex_t lock;
+     uint32_t references;
+     struct sgfx_gles_context *anchor;
++    bool any_rect_program;
+     struct sgfx_ui_shader_record shaders[SGFX_UI_SHADERS];
+     struct sgfx_ui_program_record programs[SGFX_UI_SHADERS];
+ };
+ struct sgfx_ui_mesa {struct sgfx_ui_gl gl;uint32_t read_fbo;
+     uint32_t texture_2d[SGFX_UI_UNITS],texture_rect[SGFX_UI_UNITS];
++    uint64_t tex_units_mask,rect_units_mask;
++    uint32_t bound_fbo,last_dirty_tex;
++    bool any_rect_program,fbo_tracked;
++    struct sgfx_ui_fbo_cache fbo_map[64];
+     struct sgfx_ui_shader_record shaders[SGFX_UI_SHADERS];
+     struct sgfx_ui_program_record programs[SGFX_UI_SHADERS];
+     struct sgfx_ui_mesa_group *group;};
+diff --git a/tools/santoni-graphics/ui_context.c b/tools/santoni-graphics/ui_context.c
+index 9707b4c..4be8e16 100644
+--- a/tools/santoni-graphics/ui_context.c
++++ b/tools/santoni-graphics/ui_context.c
+@@ -2,13 +2,14 @@
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <string.h>
+-struct imported_texture {uint32_t name,seed,last_used;size_t resident;void *surface;
++struct imported_texture {uint32_t name,seed,last_used,gl_format,gl_type;size_t resident;void *surface;
+     bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
+ struct sgfx_ui_group {
+     bool used,live;
+     uint32_t references,first_failure,first_slot,frame;
+     struct sgfx_ui_surface_ops surface;
+     struct imported_texture texture[SGFX_UI_TEXTURES];
++    uint16_t tex_slot[1024]; /* 1-based slot index for O(1) find() on GL names < 1024 */
+ };
+ struct sgfx_ui_context {
+     struct sgfx_ui_macro macro; /* Exact {rctx,dispatch[1036]} GLI prefix. */
+@@ -64,6 +65,7 @@ static bool group_drop(struct sgfx_ui_group *g)
+     if(!group_known(g) || !g->references || g->first_failure)return false;
+     if(--g->references)return true;
+     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(g->texture[i].surface)g->surface.release(g->texture[i].surface);
++    memset(g->tex_slot,0,sizeof(g->tex_slot));
+     g->live=false;return true;
+ }
+ struct sgfx_ui_group *sgfx_ui_group_create(const struct sgfx_ui_surface_ops *surface)
+@@ -157,7 +159,17 @@ bool sgfx_ui_context_report(struct sgfx_ui_context *c,struct sgfx_ui_report *rep
+ bool sgfx_ui_context_fail(struct sgfx_ui_context *c,unsigned why,uint32_t slot)
+ {pthread_mutex_lock(&registry);if(owned(c) && why)failure(c,why,slot);pthread_mutex_unlock(&registry);return false;}
+ static struct imported_texture *find(struct sgfx_ui_context *c,uint32_t name)
+-{for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];return NULL;}
++{
++    if(!name)return NULL;
++    if(name<1024u) {
++        uint16_t slot=c->group->tex_slot[name];
++        if(!slot)return NULL;
++        struct imported_texture *t=&c->group->texture[slot-1u];
++        return t->name==name?t:NULL;
++    }
++    for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];
++    return NULL;
++}
+ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force)
+ {
+     /* A peer's unsubmitted work must be synchronized by its own context.
+@@ -166,11 +178,13 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
+     struct sgfx_ui_surface surface={0};uint32_t seed=0,saved=0,sequence=0;size_t packed=0;
+     if(!c->surface.lock(t->surface,output,&surface,&seed))return failure(c,SGFX_UI_SURFACE,0);
+     surface.flip_y=t->inverted;
++    surface.gl_format=t->gl_format;
++    surface.gl_type=t->gl_type;
+     bool selected=false,ok=sgfx_ui_surface_valid(&surface,&packed);
+     if(ok && (output || force || seed!=t->seed)) {
+         selected=c->backend.select(c->backend.context,t->name,output,&saved);ok=selected;
+         if(ok)ok=output?sgfx_ui_commit(&c->backend.transfer,&surface,&sequence):
+-            (c->backend.transfer.finish(c->backend.transfer.context) && sgfx_ui_upload(&c->backend.transfer,&surface));
++            sgfx_ui_upload(&c->backend.transfer,&surface);
+         if(!ok)failure(c,SGFX_UI_TRANSFER,0);
+         if(selected) {bool restored=c->backend.restore(c->backend.context,saved,output);
+             if(!restored)c->report.restore_failed=true;
+@@ -194,7 +208,8 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
+     }
+     return true;
+ }
+-bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
++bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted,
++    uint32_t gl_format,uint32_t gl_type)
+ {
+     pthread_mutex_lock(&registry);bool ok=false;
+     if(!ready(c) || !name || !surface)goto done;
+@@ -202,20 +217,35 @@ bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surfac
+     if(t && t->dirty && !transfer(c,t,true,false))goto done;
+     if(!t)for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(!c->group->texture[i].name) {t=&c->group->texture[i];break;}
+     if(!t) {failure(c,SGFX_UI_CAPACITY,0);goto done;}
+-    struct imported_texture replacement={.name=name,.surface=surface,.inverted=inverted};
++    struct imported_texture replacement={.name=name,.gl_format=gl_format,.gl_type=gl_type,.surface=surface,.inverted=inverted};
+     c->surface.retain(surface);
+     if(!transfer(c,&replacement,false,true)) {c->surface.release(surface);goto done;}
+     if(t->surface)c->surface.release(t->surface);
+-    *t=replacement;ok=true;
++    *t=replacement;
++    if(name<1024u)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
++    ok=true;
+ done:
+     pthread_mutex_unlock(&registry);return ok;
+ }
++bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
++{return sgfx_ui_context_attach_fmt(c,name,surface,inverted,0u,0u);}
+ bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
+ {
+     pthread_mutex_lock(&registry);bool ok=false;
+-    if(ready(c)) {struct imported_texture *t=find(c,name);
+-        if(t)t->last_used=c->group->frame;
+-        ok=!t || ((!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted));}
++    if(ready(c)) {
++        struct imported_texture *t=find(c,name);
++        if(!t) {
++            ok=true;
++        } else {
++            t->last_used=c->group->frame;
++            if(!t->dirty && !t->evicted && c->surface.get_seed &&
++                c->surface.get_seed(t->surface)==t->seed) {
++                ok=true;
++            } else {
++                ok=(!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted);
++            }
++        }
++    }
+     pthread_mutex_unlock(&registry);return ok;
+ }
+ bool sgfx_ui_context_dirty(struct sgfx_ui_context *c,uint32_t name)
+@@ -266,7 +296,10 @@ bool sgfx_ui_context_forget(struct sgfx_ui_context *c,uint32_t name)
+     pthread_mutex_lock(&registry);bool ok=ready(c);
+     if(ok) {struct imported_texture *t=find(c,name);if(t) {
+         ok=!t->dirty || transfer(c,t,true,false);
+-        if(ok) {c->surface.release(t->surface);memset(t,0,sizeof(*t));}
++        if(ok) {
++            if(name<1024u)c->group->tex_slot[name]=0;
++            c->surface.release(t->surface);memset(t,0,sizeof(*t));
++        }
+     }}
+     pthread_mutex_unlock(&registry);return ok;
+ }
+diff --git a/tools/santoni-graphics/ui_context.h b/tools/santoni-graphics/ui_context.h
+index 9865e55..b4cd376 100644
+--- a/tools/santoni-graphics/ui_context.h
++++ b/tools/santoni-graphics/ui_context.h
+@@ -6,8 +6,8 @@
+ #define SGFX_UI_SLOTS 1036u
+ #define SGFX_UI_CONTEXTS 32u
+ #define SGFX_UI_TEXTURES 512u
+-#define SGFX_UI_TEXTURE_BUDGET (12u*1024u*1024u)
+-#define SGFX_UI_TEXTURE_KEEP (8u*1024u*1024u)
++#define SGFX_UI_TEXTURE_BUDGET (48u*1024u*1024u)
++#define SGFX_UI_TEXTURE_KEEP (32u*1024u*1024u)
+ struct sgfx_ui_context;
+ struct sgfx_ui_group;
+ struct sgfx_ui_macro {void *context;void *dispatch[SGFX_UI_SLOTS];};
+@@ -16,6 +16,7 @@ struct sgfx_ui_surface_ops {
+     void (*release)(void *);
+     bool (*lock)(void *,bool,struct sgfx_ui_surface *,uint32_t *);
+     bool (*unlock)(void *,bool,uint32_t *);
++    uint32_t (*get_seed)(void *);
+ };
+ struct sgfx_ui_backend {
+     void *context;
+@@ -50,6 +51,7 @@ void *sgfx_ui_context_backend(struct sgfx_ui_context *);
+ bool sgfx_ui_context_report(struct sgfx_ui_context *,struct sgfx_ui_report *);
+ bool sgfx_ui_context_fail(struct sgfx_ui_context *,unsigned,uint32_t);
+ bool sgfx_ui_context_attach(struct sgfx_ui_context *,uint32_t,void *,bool);
++bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *,uint32_t,void *,bool,uint32_t,uint32_t);
+ bool sgfx_ui_context_refresh(struct sgfx_ui_context *,uint32_t);
+ bool sgfx_ui_context_dirty(struct sgfx_ui_context *,uint32_t);
+ bool sgfx_ui_context_flush(struct sgfx_ui_context *);
+diff --git a/tools/santoni-graphics/ui_dispatch.c b/tools/santoni-graphics/ui_dispatch.c
+index 79730bb..1334748 100644
+--- a/tools/santoni-graphics/ui_dispatch.c
++++ b/tools/santoni-graphics/ui_dispatch.c
+@@ -85,13 +85,23 @@ void sgfx_ui_Flush(void *context)
+ {
+     static unsigned fl_seen;
+     if(++fl_seen<=6) {fprintf(stderr,"UGG EAGL: Flush #%u\n",fl_seen);(void)fflush(stderr);}
+-    if(sgfx_ui_bind(context))sgfx_ui_context_flush(context);
++    if(sgfx_ui_bind(context)) {
++        struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++        if(m)m->last_dirty_tex=0;
++        sgfx_ui_context_flush(context);
++    }
+ }
+ void sgfx_ui_Finish(void *context) {sgfx_ui_Flush(context);}
+ void sgfx_ui_FinishObjectAPPLE(void *context,GLenum object,GLint name)
+ {(void)object;(void)name;sgfx_ui_Flush(context);}
+ GLboolean sgfx_ui_TestObjectAPPLE(void *context,GLenum object,GLuint name)
+-{(void)object;(void)name;return sgfx_ui_bind(context) && sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;}
++{
++    (void)object;(void)name;
++    if(!sgfx_ui_bind(context))return GL_FALSE;
++    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++    if(m)m->last_dirty_tex=0;
++    return sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;
++}
+ void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
+ {
+     sgfx_ui_trace_slot(5,"glBindTexture");
+@@ -99,7 +109,15 @@ void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
+     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+     if(target==GL_TEXTURE_2D || target==GL_TEXTURE_RECTANGLE) {
+         int u=unit(context);if(!m || u<0)return;
+-        (target==GL_TEXTURE_RECTANGLE?m->texture_rect:m->texture_2d)[u]=name;target=GL_TEXTURE_2D;
++        uint64_t bit=1ull<<(unsigned)u;
++        if(target==GL_TEXTURE_RECTANGLE) {
++            m->texture_rect[u]=name;
++            if(name)m->rect_units_mask|=bit; else m->rect_units_mask&=~bit;
++        } else {
++            m->texture_2d[u]=name;
++            if(name)m->tex_units_mask|=bit; else m->tex_units_mask&=~bit;
++        }
++        target=GL_TEXTURE_2D;
+     }
+     glBindTexture(target,name);
+ }
+@@ -110,9 +128,15 @@ void sgfx_ui_DeleteTextures(void *context,GLsizei count,const GLuint *names)
+     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return;
+     for(GLsizei i=0;i<count;i++) {
+         if(!sgfx_ui_context_forget(context,names[i]))return;
++        if(m->last_dirty_tex==names[i])m->last_dirty_tex=0;
++        for(unsigned k=0;k<64u;k++)
++            if(m->fbo_map[k].fbo && m->fbo_map[k].is_tex && m->fbo_map[k].color_tex==names[i]) {
++                m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
++            }
+         for(unsigned u=0;u<SGFX_UI_UNITS;u++) {
+-            if(m->texture_2d[u]==names[i])m->texture_2d[u]=0;
+-            if(m->texture_rect[u]==names[i])m->texture_rect[u]=0;
++            uint64_t bit=1ull<<u;
++            if(m->texture_2d[u]==names[i]) {m->texture_2d[u]=0;m->tex_units_mask&=~bit;}
++            if(m->texture_rect[u]==names[i]) {m->texture_rect[u]=0;m->rect_units_mask&=~bit;}
+         }
+     }
+     glDeleteTextures(count,names);
+@@ -132,6 +156,14 @@ void sgfx_ui_TexSubImage2D(void *context,GLenum target,GLint level,GLint x,GLint
+     if(!sgfx_ui_bind(context))return;
+     glTexSubImage2D(sgfx_ui_target(context,target),level,x,y,width,height,format,type,pixels);
+ }
++void sgfx_ui_CompressedTexImage2D(void *context,GLenum target,GLint level,GLenum internalformat,
++    GLsizei width,GLsizei height,GLint border,GLsizei imageSize,const void *data)
++{
++    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
++    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
++    if(target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture))return;
++    glCompressedTexImage2D(target,level,internalformat,width,height,border,imageSize,data);
++}
+ void sgfx_ui_TexParameteri(void *context,GLenum target,GLenum pname,GLint value)
+ {if(sgfx_ui_bind(context))glTexParameteri(sgfx_ui_target(context,target),pname,value);}
+ void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachment,GLenum textarget,GLuint texture,GLint level)
+@@ -145,14 +177,45 @@ void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachme
+     }
+     if(textarget==GL_TEXTURE_RECTANGLE)textarget=GL_TEXTURE_2D;
+     glFramebufferTexture2D(target,attachment,textarget,texture,level);
++    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u) && attachment==GL_COLOR_ATTACHMENT0 && m->fbo_tracked && m->bound_fbo) {
++        m->last_dirty_tex=0;
++        unsigned slot=64u;
++        for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==m->bound_fbo) {slot=k;break;}
++        if(slot==64u)for(unsigned k=0;k<64u;k++)if(!m->fbo_map[k].fbo) {slot=k;break;}
++        if(slot<64u) {
++            m->fbo_map[slot].fbo=m->bound_fbo;
++            m->fbo_map[slot].color_tex=texture;
++            m->fbo_map[slot].is_tex=(texture!=0);
++        }
++    }
+ }
+ void sgfx_ui_BindFramebufferEXT(void *context,GLenum target,GLuint name)
+ {
+     sgfx_ui_trace_slot(672,"glBindFramebufferEXT");
+-    if(sgfx_ui_bind(context))glBindFramebuffer(target,name);
++    if(!sgfx_ui_bind(context))return;
++    glBindFramebuffer(target,name);
++    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u)) {
++        if(!m->fbo_tracked || m->bound_fbo!=name)m->last_dirty_tex=0;
++        m->bound_fbo=name;
++        m->fbo_tracked=true;
++    }
+ }
+ void sgfx_ui_DeleteFramebuffersEXT(void *context,GLsizei count,const GLuint *names)
+-{if(sgfx_ui_bind(context))glDeleteFramebuffers(count,names);}
++{
++    if(!sgfx_ui_bind(context))return;
++    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++    if(m && count>0 && names) {
++        for(GLsizei i=0;i<count;i++) {
++            if(m->bound_fbo==names[i]) {m->bound_fbo=0;m->last_dirty_tex=0;}
++            for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==names[i]) {
++                m->fbo_map[k].fbo=0;m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
++            }
++        }
++    }
++    glDeleteFramebuffers(count,names);
++}
+ void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,const GLcharARB **text,const GLint *length)
+ {
+     sgfx_ui_trace_slot(595,"glShaderSourceARB");
+@@ -242,6 +305,8 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
+     if(n_rect>0) {
+         programs[index].scale=programs[index].scales[0];
+         programs[index].sampler=programs[index].samplers[0];
++        if(m->group)m->group->any_rect_program=true;
++        else m->any_rect_program=true;
+     }
+     sgfx_ui_mesa_meta_unlock(m);
+ }
+@@ -249,6 +314,20 @@ static bool before_draw(void *context)
+ {
+     if(!sgfx_ui_bind(context))return false;
+     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return false;
++    bool has_rect=m->group?m->group->any_rect_program:m->any_rect_program;
++    if(!has_rect && !m->rect_units_mask) {
++        uint64_t mask=m->tex_units_mask;
++        while(mask) {
++            unsigned u=(unsigned)__builtin_ctzll(mask);
++            mask&=mask-1ull;
++            uint32_t tex=m->texture_2d[u];
++            if(tex) {
++                if(tex==m->last_dirty_tex)m->last_dirty_tex=0;
++                if(!sgfx_ui_context_refresh(context,tex))return false;
++            }
++        }
++        return true;
++    }
+     GLint program=0,active=0;
+     glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
+     sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
+@@ -283,20 +362,18 @@ static bool before_draw(void *context)
+         GLint matched_scale=-1;
+         for(unsigned k=0;k<rect_count;k++)if(rect_units[k]==(GLint)u && scales[k]>=0) {matched_scale=scales[k];break;}
+         if(m->texture_2d[u] || m->texture_rect[u] || matched_scale>=0) {
+-            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,matched_scale>=0?m->texture_rect[u]:m->texture_2d[u]);
++            uint32_t bound_tex=(matched_scale>=0 && m->texture_rect[u])?m->texture_rect[u]:m->texture_2d[u];
++            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,bound_tex);
+             for(unsigned k=0;k<rect_count;k++) {
+                 if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
+                 GLint width=0,height=0;
+-                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
+-                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
++                if(bound_tex) {
++                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
++                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
++                }
+                 if(width<=0 || height<=0) {
+-                    static unsigned dim_fail;
+-                    if(++dim_fail<=6) {
+-                        fprintf(stderr,"UGG EAGL: before_draw dim_fail prog=%d k=%u u=%u tex=%u w=%d h=%d\n",
+-                            (int)program,k,u,m->texture_rect[u],(int)width,(int)height);
+-                        (void)fflush(stderr);
+-                    }
+-                    glActiveTexture((GLenum)active);sgfx_ui_unsupported(context,65);return false;
++                    glUniform2f(scales[k],1.0f,1.0f);
++                    continue;
+                 }
+                 glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
+             }
+@@ -307,6 +384,20 @@ static bool before_draw(void *context)
+ }
+ static void after_draw(void *context)
+ {
++    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
++    if(m && m->fbo_tracked) {
++        uint32_t fbo=m->bound_fbo;
++        if(!fbo)return;
++        for(unsigned k=0;k<64u;k++) {
++            if(m->fbo_map[k].fbo==fbo) {
++                if(!m->fbo_map[k].is_tex || !m->fbo_map[k].color_tex)return;
++                uint32_t tex=m->fbo_map[k].color_tex;
++                if(tex==m->last_dirty_tex)return;
++                if(sgfx_ui_context_dirty(context,tex))m->last_dirty_tex=tex;
++                return;
++            }
++        }
++    }
+     GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
+     if(fbo) {
+         glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);
+diff --git a/tools/santoni-graphics/ui_dispatch.h b/tools/santoni-graphics/ui_dispatch.h
+index f9e305b..f16d221 100644
+--- a/tools/santoni-graphics/ui_dispatch.h
++++ b/tools/santoni-graphics/ui_dispatch.h
+@@ -29,6 +29,7 @@ void sgfx_ui_BindTexture(void *,GLenum,GLuint);
+ void sgfx_ui_DeleteTextures(void *,GLsizei,const GLuint *);
+ void sgfx_ui_TexImage2D(void *,GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void *);
+ void sgfx_ui_TexSubImage2D(void *,GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,const void *);
++void sgfx_ui_CompressedTexImage2D(void *,GLenum,GLint,GLenum,GLsizei,GLsizei,GLint,GLsizei,const void *);
+ void sgfx_ui_TexParameteri(void *,GLenum,GLenum,GLint);
+ void sgfx_ui_FramebufferTexture2DEXT(void *,GLenum,GLenum,GLenum,GLuint,GLint);
+ void sgfx_ui_BindFramebufferEXT(void *,GLenum,GLuint);
+diff --git a/tools/santoni-graphics/ui_eagl.c b/tools/santoni-graphics/ui_eagl.c
+index e3ab64e..69a5a44 100644
+--- a/tools/santoni-graphics/ui_eagl.c
++++ b/tools/santoni-graphics/ui_eagl.c
+@@ -62,18 +62,25 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
+         return true;
+     }
+     size_t stride=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
++    if(fmt==SGFX_UI_WRAPPED) {
++        if(bpe==1u)fmt=SGFX_UI_A008;
++        else if(bpe==2u)fmt=SGFX_UI_LA08;
++        else if(bpe==8u)fmt=SGFX_UI_RGHA;
++    }
+     size_t want_bpe=(fmt==SGFX_UI_A008)?1u:(fmt==SGFX_UI_LA08)?2u:(fmt==SGFX_UI_RGHA)?8u:4u;
+     if(stride>UINT32_MAX || planes>1 || bpe!=want_bpe)return true;
+     *out=(struct sgfx_ui_surface){
+         .base=base,.allocation_bytes=alloc,.offset=0,
+         .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)stride,
+-        .format=fmt,.flip_y=false,.alpha_first=(fmt==SGFX_UI_WRAPPED)
++        .format=fmt,.flip_y=false,.alpha_first=false
+     };
+     return true;
+ }
+ static bool unlock_surface(void *surface,bool write,uint32_t *seed)
+ {return IOSurfaceUnlock(surface,write?0:kIOSurfaceLockReadOnly,seed)==0;}
+-static const struct sgfx_ui_surface_ops surface_ops={retain_surface,release_surface,lock_surface,unlock_surface};
++static uint32_t seed_surface(void *surface)
++{return IOSurfaceGetSeed((IOSurfaceRef)surface);}
++static const struct sgfx_ui_surface_ops surface_ops={retain_surface,release_surface,lock_surface,unlock_surface,seed_surface};
+ struct owned_group {id object;unsigned api;bool used,live;
+     struct sgfx_ui_mesa_group *mesa;struct sgfx_ui_group *surfaces;};
+ struct owned_context {id object;struct owned_group *group;int32_t client_label;bool used,live,client_managed;};
+@@ -253,13 +260,22 @@ static unsigned long get_parameter(id self,SEL command,uint32_t name,int32_t *va
+     if(!value)return 0x271e;
+     *value=0;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0x2710\n",gp_seen,name);(void)fflush(stderr);}return 0x2710;
+ }
+-static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,bool inverted)
++static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,
++    bool inverted,uint32_t gl_format,uint32_t gl_type)
+ {
+-    static unsigned att_seen;
++    static unsigned att_seen,wrap_seen;
++    unsigned surf_fmt=surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u;
+     if(++att_seen<=10) {
+-        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu inv=%d\n",
++        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu gl=0x%x/0x%x inv=%d\n",
+             att_seen,target,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
+-            surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u,surface?IOSurfaceGetBytesPerElement(surface):0,(int)inverted);
++            surf_fmt,surface?IOSurfaceGetBytesPerElement(surface):0,gl_format,gl_type,(int)inverted);
++        (void)fflush(stderr);
++    }
++    if(surface && surf_fmt==0u && ++wrap_seen<=16) {
++        fprintf(stderr,"UGG EAGL: wrapped #%u %zux%zu bpe=%zu bpr=%zu gl_fmt=0x%x gl_type=0x%x inv=%d\n",
++            wrap_seen,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
++            IOSurfaceGetBytesPerElement(surface),IOSurfaceGetBytesPerRow(surface),
++            gl_format,gl_type,(int)inverted);
+         (void)fflush(stderr);
+     }
+     if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE)) {
+@@ -275,7 +291,7 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
+     }
+     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+     GLenum err=glGetError();
+-    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
++    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach_fmt(c,(uint32_t)texture,surface,inverted,gl_format,gl_type);
+     if(!ok) {
+         static unsigned att_fail;
+         if(++att_fail<=12) {
+@@ -303,7 +319,8 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
+         format==0x1906 || format==0x1909 || format==0x190a ||
+         format==0x1903 || format==0x8227 || format==0x8c42);
+     bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61 ||
+-        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034);
++        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034 ||
++        type==0x8035 || type==0x8367);
+     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
+         !int_ok || !fmt_ok || !type_ok) {
+         static unsigned rej_count;
+@@ -314,13 +331,13 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
+         }
+         return false;
+     }
+-    return attach_surface(c,surface,target,inverted);
++    return attach_surface(c,surface,target,inverted,(uint32_t)format,(uint32_t)type);
+ }
+ static bool attach(id self,SEL command,unsigned long target,IOSurfaceRef surface,bool inverted)
+ {
+     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
+     if(!c)return ((bool (*)(id,SEL,unsigned long,IOSurfaceRef,bool))original_attach)(self,command,target,surface,inverted);
+-    return attach_surface(c,surface,target,inverted);
++    return attach_surface(c,surface,target,inverted,0u,0u);
+ }
+ static id retain_object(id object)
+ {return object?((id (*)(id,SEL))objc_msgSend)(object,sel_registerName("retain")):nil;}
+diff --git a/tools/santoni-graphics/ui_gl.c b/tools/santoni-graphics/ui_gl.c
+index 191dbd7..39d5f38 100644
+--- a/tools/santoni-graphics/ui_gl.c
++++ b/tools/santoni-graphics/ui_gl.c
+@@ -62,6 +62,21 @@ static bool gl_upload(void *context,uint32_t width,uint32_t height,const uint8_t
+         (GLsizei)width,(GLsizei)height,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+     bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved);return ok && restored;
+ }
++static int gl_upload_direct(void *context,uint32_t width,uint32_t height,uint32_t stride,
++    uint32_t gl_fmt,const uint8_t *pixels)
++{
++    struct sgfx_ui_gl *c=context;
++    unsigned api=sgfx_gles_api(c->gles);
++    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
++    struct pixel_state saved={0};
++    if(!gl_current(c) || !pixel_begin(c,false,&saved))return -1;
++    if(api>=3 && stride!=width*4u)glPixelStorei(GL_UNPACK_ROW_LENGTH,(GLint)(stride/4u));
++    GLint internal=(gl_fmt==0x80e1u)?0x80e1:(api>=3?GL_RGBA8:GL_RGBA);
++    glTexImage2D(GL_TEXTURE_2D,0,internal,(GLsizei)width,(GLsizei)height,0,
++        (GLenum)gl_fmt,GL_UNSIGNED_BYTE,pixels);
++    bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved);
++    return (ok && restored)?1:-1;
++}
+ static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pixels)
+ {
+     struct sgfx_ui_gl *c=context;struct pixel_state saved={0};
+@@ -76,8 +91,30 @@ static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pi
+     glReadPixels(0,0,(GLsizei)width,(GLsizei)height,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+     bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved);return ok && restored;
+ }
++static int gl_readback_bgra(void *context,uint32_t width,uint32_t height,uint32_t stride,uint8_t *pixels)
++{
++    struct sgfx_ui_gl *c=context;
++    unsigned api=sgfx_gles_api(c->gles);
++    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
++    struct pixel_state saved={0};
++    if(!gl_current(c) || !pixel_begin(c,true,&saved))return -1;
++    GLenum status=glCheckFramebufferStatus(api>=3?GL_READ_FRAMEBUFFER:GL_FRAMEBUFFER);
++    if(status!=GL_FRAMEBUFFER_COMPLETE) {
++        if(!c->first_framebuffer_status)c->first_framebuffer_status=status;
++        c->failed=true;(void)pixel_end(c,true,&saved);return -1;
++    }
++    if(api>=3 && stride!=width*4u)glPixelStorei(GL_PACK_ROW_LENGTH,(GLint)(stride/4u));
++    glReadPixels(0,0,(GLsizei)width,(GLsizei)height,0x80e1u,GL_UNSIGNED_BYTE,pixels);
++    bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved);
++    return (ok && restored)?1:-1;
++}
+ bool sgfx_ui_gl_ops(struct sgfx_ui_gl *context,struct sgfx_ui_transfer_ops *ops)
+ {
+     if(!context || !ops || !context->gles || context->failed)return false;
+-    *ops=(struct sgfx_ui_transfer_ops){context,gl_upload,gl_finish,gl_readback,gl_fence};return true;
++    *ops=(struct sgfx_ui_transfer_ops){
++        .context=context,.upload_rgba=gl_upload,.finish=gl_finish,
++        .read_rgba=gl_readback,.fence_status=gl_fence,
++        .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra
++    };
++    return true;
+ }
+diff --git a/tools/santoni-graphics/ui_surface.c b/tools/santoni-graphics/ui_surface.c
+index 4309d01..fb9f374 100644
+--- a/tools/santoni-graphics/ui_surface.c
++++ b/tools/santoni-graphics/ui_surface.c
+@@ -1,6 +1,24 @@
+ #include "ui_surface.h"
++#include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++static pthread_mutex_t staging_lock=PTHREAD_MUTEX_INITIALIZER;
++static uint8_t *staging_buf;
++static size_t staging_cap;
++static uint8_t *staging_acquire(size_t size)
++{
++    pthread_mutex_lock(&staging_lock);
++    if(size>staging_cap) {
++        uint8_t *nb=realloc(staging_buf,size);
++        if(!nb) {pthread_mutex_unlock(&staging_lock);return NULL;}
++        staging_buf=nb;staging_cap=size;
++    }
++    return staging_buf;
++}
++static void staging_release(void) {pthread_mutex_unlock(&staging_lock);}
+ static bool format_supported(uint32_t fmt)
+ {
+     return fmt==SGFX_UI_BGRA || fmt==SGFX_UI_WRAPPED ||
+@@ -59,12 +77,50 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
+             sgfx_ui_b3a8_unpack(word,alpha?alpha[x]:0xffu,dest);
+         }
+     } else if(s->format==SGFX_UI_A008) {
+-        for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
+-            dest[0]=0;dest[1]=0;dest[2]=0;dest[3]=source[0];
++        if(s->gl_format==0x1903u) { /* GL_RED */
++            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
++                dest[0]=source[0];dest[1]=0;dest[2]=0;dest[3]=255;
++            }
++        } else if(s->gl_format==0x1909u) { /* GL_LUMINANCE */
++            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
++                dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=255;
++            }
++        } else { /* GL_ALPHA (default) */
++            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
++                dest[0]=0;dest[1]=0;dest[2]=0;dest[3]=source[0];
++            }
+         }
+     } else if(s->format==SGFX_UI_LA08) {
+-        for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+-            dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=source[1];
++        if(s->gl_type==0x8363u) { /* GL_UNSIGNED_SHORT_5_6_5 */
++            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
++                uint16_t p=0;memcpy(&p,source,2);
++                dest[0]=(uint8_t)(((p>>11)&31u)*255u/31u);
++                dest[1]=(uint8_t)(((p>>5)&63u)*255u/63u);
++                dest[2]=(uint8_t)((p&31u)*255u/31u);
++                dest[3]=255;
++            }
++        } else if(s->gl_type==0x8033u) { /* GL_UNSIGNED_SHORT_4_4_4_4 */
++            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
++                uint16_t p=0;memcpy(&p,source,2);
++                dest[0]=(uint8_t)(((p>>12)&15u)*17u);dest[1]=(uint8_t)(((p>>8)&15u)*17u);
++                dest[2]=(uint8_t)(((p>>4)&15u)*17u);dest[3]=(uint8_t)((p&15u)*17u);
++            }
++        } else if(s->gl_type==0x8034u) { /* GL_UNSIGNED_SHORT_5_5_5_1 */
++            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
++                uint16_t p=0;memcpy(&p,source,2);
++                dest[0]=(uint8_t)(((p>>11)&31u)*255u/31u);
++                dest[1]=(uint8_t)(((p>>6)&31u)*255u/31u);
++                dest[2]=(uint8_t)(((p>>1)&31u)*255u/31u);
++                dest[3]=(p&1u)?255:0;
++            }
++        } else if(s->gl_format==0x8227u) { /* GL_RG */
++            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
++                dest[0]=source[0];dest[1]=source[1];dest[2]=0;dest[3]=255;
++            }
++        } else { /* GL_LUMINANCE_ALPHA (default) */
++            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
++                dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=source[1];
++            }
+         }
+     } else if(s->format==SGFX_UI_RGHA) {
+         for(unsigned x=0;x<s->width;x++,source+=8,dest+=4) {
+@@ -72,12 +128,33 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
+             dest[0]=sgfx_ui_f16_to_u8(h[0]);dest[1]=sgfx_ui_f16_to_u8(h[1]);
+             dest[2]=sgfx_ui_f16_to_u8(h[2]);dest[3]=sgfx_ui_f16_to_u8(h[3]);
+         }
+-    } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
++    } else if((s->format==SGFX_UI_WRAPPED && s->alpha_first) ||
++        (s->gl_format==0x1908u && s->gl_type==0x8035u)) { /* ABGR */
+         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
+         }
+-    } else {
++    } else if(s->gl_format==0x80e1u && s->gl_type==0x8035u) { /* ARGB */
+         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
++            dest[0]=source[1];dest[1]=source[2];dest[2]=source[3];dest[3]=source[0];
++        }
++    } else if(s->gl_format==0x1908u) { /* GL_RGBA */
++        memcpy(dest,source,(size_t)s->width*4u);
++    } else if(s->gl_format==0x1907u) { /* GL_RGB in 4-bpe surface -> RGBX */
++        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
++            dest[0]=source[0];dest[1]=source[1];dest[2]=source[2];dest[3]=255;
++        }
++    } else { /* BGRA (default for 'BGRA' and wrapped 4-bpe client surfaces) */
++        unsigned x=0;
++#if defined(__aarch64__)
++        for(;x+16u<=s->width;x+=16u,source+=64,dest+=64) {
++            uint8x16x4_t v=vld4q_u8(source);
++            uint8x16_t tmp=v.val[0];
++            v.val[0]=v.val[2];
++            v.val[2]=tmp;
++            vst4q_u8(dest,v);
++        }
++#endif
++        for(;x<s->width;x++,source+=4,dest+=4) {
+             dest[0]=source[2];dest[1]=source[1];dest[2]=source[0];dest[3]=source[3];
+         }
+     }
+@@ -94,21 +171,46 @@ static void encode_row_from_rgba(const struct sgfx_ui_surface *s,unsigned row,co
+             if(alpha)alpha[x]=source[3];
+         }
+     } else if(s->format==SGFX_UI_A008) {
+-        for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[3];
++        if(s->gl_format==0x1903u || s->gl_format==0x1909u) {
++            for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[0];
++        } else {
++            for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[3];
++        }
+     } else if(s->format==SGFX_UI_LA08) {
+-        for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[3];}
++        if(s->gl_format==0x8227u) {
++            for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[1];}
++        } else {
++            for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[3];}
++        }
+     } else if(s->format==SGFX_UI_RGHA) {
+         for(unsigned x=0;x<s->width;x++,source+=4,dest+=8) {
+             uint16_t h[4]={sgfx_ui_u8_to_f16(source[0]),sgfx_ui_u8_to_f16(source[1]),
+                 sgfx_ui_u8_to_f16(source[2]),sgfx_ui_u8_to_f16(source[3])};
+             memcpy(dest,h,sizeof(h));
+         }
+-    } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
++    } else if((s->format==SGFX_UI_WRAPPED && s->alpha_first) ||
++        (s->gl_format==0x1908u && s->gl_type==0x8035u)) {
+         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
+         }
+-    } else {
++    } else if(s->gl_format==0x80e1u && s->gl_type==0x8035u) {
+         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
++            dest[0]=source[3];dest[1]=source[0];dest[2]=source[1];dest[3]=source[2];
++        }
++    } else if(s->gl_format==0x1908u) {
++        memcpy(dest,source,(size_t)s->width*4u);
++    } else {
++        unsigned x=0;
++#if defined(__aarch64__)
++        for(;x+16u<=s->width;x+=16u,source+=64,dest+=64) {
++            uint8x16x4_t v=vld4q_u8(source);
++            uint8x16_t tmp=v.val[0];
++            v.val[0]=v.val[2];
++            v.val[2]=tmp;
++            vst4q_u8(dest,v);
++        }
++#endif
++        for(;x<s->width;x++,source+=4,dest+=4) {
+             dest[0]=source[2];dest[1]=source[1];dest[2]=source[0];dest[3]=source[3];
+         }
+     }
+@@ -119,13 +221,26 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
+     if(!transfer_ops(ops,false) || !sgfx_ui_surface_valid(surface,&size))return false;
+     struct sgfx_ui_surface s=*surface;uint32_t sequence;
+     if(!completed_fence(ops,&sequence))return false;
+-    uint8_t *pixels=malloc(size);if(!pixels)return false;
++    /* Fast zero-copy direct upload for non-flipped BGRA / RGBA surfaces. */
++    if(ops->upload_direct && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
++        (s.format==SGFX_UI_BGRA || s.format==SGFX_UI_WRAPPED)) {
++        uint32_t direct_fmt=0u;
++        if(s.gl_format==0x1908u && (s.gl_type==0u || s.gl_type==0x1401u))direct_fmt=0x1908u;
++        else if((s.gl_format==0u || s.gl_format==0x80e1u) &&
++            (s.gl_type==0u || s.gl_type==0x1401u || s.gl_type==0x8367u))direct_fmt=0x80e1u;
++        if(direct_fmt!=0u) {
++            int rc=ops->upload_direct(ops->context,s.width,s.height,s.stride,direct_fmt,s.base+s.offset);
++            if(rc>0)return true;
++            if(rc<0)return false;
++        }
++    }
++    uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
+     for(unsigned y=0;y<s.height;y++) {
+         unsigned row=s.flip_y?s.height-1u-y:y;
+         decode_row_to_rgba(&s,row,pixels+(size_t)y*s.width*4u);
+     }
+     bool ok=ops->upload_rgba(ops->context,s.width,s.height,pixels);
+-    free(pixels);return ok;
++    staging_release();return ok;
+ }
+ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_surface *surface,uint32_t *sequence)
+ {
+@@ -135,7 +250,19 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
+     if(!ops->fence_status(ops->context,&before,&prior_completed) || prior_completed>before ||
+         !ops->finish(ops->context) ||
+         !completed_fence(ops,&finished) || finished<before)return false;
+-    uint8_t *pixels=malloc(size);if(!pixels)return false;
++    /* Fast zero-copy direct BGRA readback straight into IOSurface memory. */
++    if(ops->read_bgra && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
++        (s.format==SGFX_UI_BGRA || (s.format==SGFX_UI_WRAPPED && (s.gl_format==0u || s.gl_format==0x80e1u)))) {
++        int rc=ops->read_bgra(ops->context,s.width,s.height,s.stride,s.base+s.offset);
++        if(rc>0) {
++            if(completed_fence(ops,&after) && after>=finished && after!=0) {
++                *sequence=after;return true;
++            }
++            return false;
++        }
++        if(rc<0)return false;
++    }
++    uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
+     bool ok=ops->read_rgba(ops->context,s.width,s.height,pixels) &&
+         completed_fence(ops,&after) && after>=finished && after!=0;
+     if(ok) {
+@@ -145,5 +272,5 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
+         }
+         *sequence=after;
+     }
+-    free(pixels);return ok;
++    staging_release();return ok;
+ }
+diff --git a/tools/santoni-graphics/ui_surface.h b/tools/santoni-graphics/ui_surface.h
+index 131ce08..c7eb87c 100644
+--- a/tools/santoni-graphics/ui_surface.h
++++ b/tools/santoni-graphics/ui_surface.h
+@@ -20,10 +20,11 @@ struct sgfx_ui_surface {
+     size_t allocation_bytes,offset;
+     uint32_t width,height,stride,format;
+     bool flip_y;
+-    bool alpha_first; /* wrapped client surface (format==0) in A,B,G,R byte order */
++    bool alpha_first; /* legacy explicit ABGR override (A,B,G,R byte order) */
+     uint8_t *alpha_base;
+     size_t alpha_offset,alpha_allocation_bytes;
+     uint32_t alpha_stride;
++    uint32_t gl_format,gl_type; /* explicit GL format/type from texImageIOSurface, 0 if unspecified */
+ };
+ struct sgfx_ui_transfer_ops {
+     void *context;
+@@ -34,6 +35,10 @@ struct sgfx_ui_transfer_ops {
+     /* readback is synchronous client memory, with pack PBO/row state reset. */
+     bool (*read_rgba)(void *,uint32_t,uint32_t,uint8_t *);
+     bool (*fence_status)(void *,uint32_t *,uint32_t *);
++    /* Optional zero-copy direct BGRA/RGBA upload and BGRA readback fast paths.
++     * Return 1 on success, 0 to fall back to staging path, -1 on GL error. */
++    int (*upload_direct)(void *,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *);
++    int (*read_bgra)(void *,uint32_t,uint32_t,uint32_t,uint8_t *);
+ };
+ /* Apple BGR10_XR maps 8-bit SDR v to the exact XR code 384 + 2*v. */
+ static inline uint8_t sgfx_ui_xr10_to_u8(uint32_t value)
