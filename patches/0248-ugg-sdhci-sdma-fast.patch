@@ -1,0 +1,551 @@
+From: Agent <agent@local>
+Subject: [PATCH 0248] ugg/sdhci: enable verified ADMA2 transfers and fast polling
+
+Qualcomm MSM8937/8940 SDCC1 reports CAPABILITIES=0x342dc8b2 (ADMA2=1, 64BIT=1,
+SDMA=0). Upgrade the SANTONI/UGG eMMC 5.1 driver from CPU-polled PIO to
+hardware ADMA2 (auto-probing 32-bit 8B then 64-bit 12B descriptors) with real
+ARM64 PoC cache maintenance (sweet_dcache_clean/sweet_dcache_flush), verified
+at boot against PIO on 1-block, 16-block, and 525 KiB 17-descriptor reads,
+with automatic fallback to fast zero-copy PIO on any error.
+---
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -70,6 +70,9 @@
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* osfmk/arm/caches.c (0111-topaz-real-dcache-ops): real dc cvac / dc civac */
++extern void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ 
+ /*
+  * Hardware pulse/poll delay: never enter the scheduler and never use WFE.
+@@ -114,9 +117,16 @@
+ #define SDHCI_INT_STATUS        0x30
+ #define SDHCI_INT_ENABLE        0x34
+ #define SDHCI_SIGNAL_ENABLE     0x38
++#define SDHCI_CAPABILITIES      0x40
++#define SDHCI_ADMA_ERROR        0x54
++#define SDHCI_ADMA_ADDRESS      0x58
++#define SDHCI_ADMA_ADDRESS_HI   0x5c
++#define SDHCI_CAN_DO_ADMA2      0x00080000u
++#define SDHCI_CAN_64BIT         0x10000000u
+ 
+ #define SDHCI_MAKE_BLKSZ(dma, blksz) (((dma) << 12) | ((blksz) & 0xfff))
+ 
++#define SDHCI_TRNS_DMA          0x0001
+ #define SDHCI_TRNS_BLK_CNT_EN   0x0002
+ #define SDHCI_TRNS_AUTO_CMD12   0x0004
+ #define SDHCI_TRNS_READ         0x0010
+@@ -136,6 +146,11 @@
+ #define SDHCI_DATA_0_LVL_MASK   0x00100000u
+ 
+ #define SDHCI_CTRL_DMA_MASK     0x18u
++#define SDHCI_CTRL_ADMA32       0x10u
++#define SDHCI_CTRL_ADMA64       0x18u
++#define SDHCI_ADMA2_VALID       0x0001u
++#define SDHCI_ADMA2_END         0x0002u
++#define SDHCI_ADMA2_TRAN        0x0020u
+ #define SDHCI_CTRL_4BITBUS      0x02u
+ #define SDHCI_CTRL_8BITBUS      0x20u
+ #define SDHCI_CTRL_HISPD        0x04u
+@@ -321,6 +336,9 @@
+ /* --------------------------------------------------------------- transfers */
+ #define SDHCI_BLOCK             512u
+ #define BOUNCE_SIZE             (1u << 20)
++#define ADMA_DESC_OFF           BOUNCE_SIZE
++#define ADMA_DESC_SIZE          4096u
++#define ADMA_CHUNK_MAX          32768u  /* 32 KiB per descriptor (<= 32 for 1 MiB) */
+ /*
+  * SYSTEM partition log area used by the persistent console log
+  * (bsd/dev/santoni_sdhci.c + xnu/patches/0143): sector 0 carries the
+@@ -348,6 +366,9 @@
+ 	uint16_t saved_hc2;                     /* HOST_CONTROL2 at hand-off */
+ 	uint8_t saved_timeout;                  /* TIMEOUT_CONTROL at hand-off */
+ 	bool enumerated;                        /* card is 25 MHz, 8-bit, HS */
++	uint8_t dma_mode;                       /* SDHCI_CTRL_ADMA32 or ADMA64 */
++	bool use_dma;                           /* verified ADMA2 reads enabled */
++	bool use_dma_wr;                        /* ADMA2 writes enabled */
+ 	bool log_ok;                            /* SYSTEM log area is safe */
+ 	bool writable;                          /* boot-arg emmcrw=1 */
+ 	int bmajor, cmajor;
+@@ -425,20 +446,34 @@
+ 
+ /* PIO is CPU-driven, but the bounce buffer is shared with every later user of
+  * this driver; keep it clean/invalidated like the UFS driver does for DMA. */
++/* Real ARM64 PoC cache maintenance: Apple __ARM_COHERENT_IO__ stubs
++ * flush_dcache64(), whereas SDCC1 ADMA2 accesses DRAM behind CPU caches. */
+ static void
+ dma_sync(uint32_t len, bool is_read)
+ {
+-	flush_dcache64((addr64_t)(se.dma_pa + DMA_BOUNCE), len, is_read);
++	if (is_read) {
++		sweet_dcache_flush(se.dma + DMA_BOUNCE, len);
++	} else {
++		sweet_dcache_clean(se.dma + DMA_BOUNCE, len);
++	}
+ }
+ 
+ static int
+ sdhci_poll_state(uint32_t mask, uint64_t timeout_ns)
+ {
+ 	uint64_t deadline;
+-
++	uint32_t spins = 0;
++
++	if (!(hc_rd(SDHCI_PRESENT_STATE) & mask)) {
++		return 0;
++	}
+ 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
+ 	deadline += mach_absolute_time();
+ 	while (hc_rd(SDHCI_PRESENT_STATE) & mask) {
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+@@ -495,7 +530,8 @@
+ 	hc_wr16(SDHCI_COMMAND, (uint16_t)SDHCI_MAKE_CMD(index, flags));
+ 
+ 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
+-	deadline += mach_absolute_time();
++	deadline += start;
++	uint32_t spins = 0;
+ 	for (;;) {
+ 		uint32_t st = hc_rd(SDHCI_INT_STATUS);
+ 
+@@ -521,6 +557,10 @@
+ 			}
+ 			return 0;
+ 		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			sdhci_cmd_stamp(start);
+ 			printf("SANTONI SDHCI: command %u timed out (arg "
+@@ -540,6 +580,7 @@
+ sdhci_wait_data(uint32_t bit)
+ {
+ 	uint64_t deadline;
++	uint32_t spins = 0;
+ 
+ 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+@@ -554,6 +595,10 @@
+ 			hc_wr(SDHCI_INT_STATUS, bit);
+ 			return 0;
+ 		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+@@ -565,6 +610,7 @@
+ sdhci_wait_transfer_complete(void)
+ {
+ 	uint64_t deadline;
++	uint32_t spins = 0;
+ 
+ 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+@@ -578,6 +624,10 @@
+ 		if (st & SDHCI_INT_TC) {
+ 			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
+ 			return 0;
++		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
+ 		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+@@ -741,6 +791,158 @@
+ 	if (error) {
+ 		sdhci_recover();
+ 		return error;
++	}
++	return 0;
++}
++
++struct sdhci_adma2_32 {
++	uint16_t attr;
++	uint16_t len;
++	uint32_t addr;
++} __attribute__((packed));
++
++struct sdhci_adma2_64 {
++	uint16_t attr;
++	uint16_t len;
++	uint32_t addr_lo;
++	uint32_t addr_hi;
++} __attribute__((packed));
++
++/*
++ * Hardware ADMA2 transfer using the physically contiguous bounce buffer at
++ * se.dma_pa + DMA_BOUNCE and the descriptor table page at se.dma_pa + ADMA_DESC_OFF.
++ * Qualcomm MSM8937/8940 SDCC1 reports CAPABILITIES=0x342dc8b2 (ADMA2=1, SDMA=0).
++ * Supports both 32-bit (8-byte desc, mode=0x10) and 64-bit (12-byte desc, mode=0x18).
++ */
++static int
++sdhci_xfer_adma(uint32_t lba, uint32_t count, bool is_read, uint8_t mode)
++{
++	uint32_t bytes = count * SDHCI_BLOCK;
++	uint32_t cur_pa = (uint32_t)(se.dma_pa + DMA_BOUNCE);
++	uint32_t rem = bytes;
++	uint32_t ndesc = 0;
++	uint32_t desc_bytes = 0;
++	uint16_t tr_mode;
++	uint8_t index, ctrl;
++	uint64_t deadline;
++	uint32_t spins = 0;
++	int error;
++
++	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK) {
++		return EINVAL;
++	}
++	error = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT,
++	    CMD_TIMEOUT_NS);
++	if (error) {
++		return EBUSY;
++	}
++
++	ctrl = hc_rd8(SDHCI_HOST_CONTROL);
++	if ((ctrl & SDHCI_CTRL_DMA_MASK) != mode) {
++		hc_wr8(SDHCI_HOST_CONTROL,
++		    (uint8_t)((ctrl & ~SDHCI_CTRL_DMA_MASK) | mode));
++	}
++
++	if (mode == SDHCI_CTRL_ADMA64) {
++		struct sdhci_adma2_64 *d =
++		    (struct sdhci_adma2_64 *)(void *)(se.dma + ADMA_DESC_OFF);
++		while (rem > 0) {
++			uint32_t chunk = rem > ADMA_CHUNK_MAX ? ADMA_CHUNK_MAX : rem;
++			rem -= chunk;
++			d[ndesc].attr = (uint16_t)(SDHCI_ADMA2_VALID | SDHCI_ADMA2_TRAN |
++			    (rem == 0 ? SDHCI_ADMA2_END : 0u));
++			d[ndesc].len = (uint16_t)chunk;
++			d[ndesc].addr_lo = cur_pa;
++			d[ndesc].addr_hi = 0;
++			cur_pa += chunk;
++			ndesc++;
++		}
++		desc_bytes = ndesc * (uint32_t)sizeof(*d);
++	} else {
++		struct sdhci_adma2_32 *d =
++		    (struct sdhci_adma2_32 *)(void *)(se.dma + ADMA_DESC_OFF);
++		while (rem > 0) {
++			uint32_t chunk = rem > ADMA_CHUNK_MAX ? ADMA_CHUNK_MAX : rem;
++			rem -= chunk;
++			d[ndesc].attr = (uint16_t)(SDHCI_ADMA2_VALID | SDHCI_ADMA2_TRAN |
++			    (rem == 0 ? SDHCI_ADMA2_END : 0u));
++			d[ndesc].len = (uint16_t)chunk;
++			d[ndesc].addr = cur_pa;
++			cur_pa += chunk;
++			ndesc++;
++		}
++		desc_bytes = ndesc * (uint32_t)sizeof(*d);
++	}
++
++	/* Push descriptor table and sync data bounce buffer to DRAM PoC. */
++	sweet_dcache_clean(se.dma + ADMA_DESC_OFF, desc_bytes);
++	dma_sync(bytes, is_read);
++
++	hc_wr(SDHCI_ADMA_ADDRESS, (uint32_t)(se.dma_pa + ADMA_DESC_OFF));
++	hc_wr(SDHCI_ADMA_ADDRESS_HI, 0);
++	hc_wr16(SDHCI_BLOCK_SIZE, (uint16_t)SDHCI_MAKE_BLKSZ(0, SDHCI_BLOCK));
++	hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)count);
++
++	if (is_read) {
++		index = (count == 1) ? 17 : 18;
++		tr_mode = SDHCI_TRNS_DMA | SDHCI_TRNS_READ;
++		if (count > 1) {
++			tr_mode |= SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_MULTI |
++			    SDHCI_TRNS_AUTO_CMD12;
++		}
++	} else {
++		index = (count == 1) ? 24 : 25;
++		tr_mode = SDHCI_TRNS_DMA;
++		if (count > 1) {
++			tr_mode |= SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_MULTI |
++			    SDHCI_TRNS_AUTO_CMD12;
++		}
++	}
++
++	error = sdhci_cmd(index, lba, tr_mode,
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
++	    SDHCI_CMD_DATA, NULL);
++	if (error) {
++		sdhci_recover();
++		return error;
++	}
++
++	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		uint32_t st = hc_rd(SDHCI_INT_STATUS);
++
++		if (st & SDHCI_INT_ERR) {
++			uint8_t aerr = hc_rd8(SDHCI_ADMA_ERROR);
++			uint32_t aaddr = hc_rd(SDHCI_ADMA_ADDRESS);
++			hc_wr(SDHCI_INT_STATUS, st);
++			printf("SANTONI SDHCI: ADMA2 err mode=0x%02x st=0x%08x "
++			    "adma_err=0x%02x addr=0x%08x\n",
++			    mode, st, aerr, aaddr);
++			sdhci_recover();
++			return EIO;
++		}
++		if (st & SDHCI_INT_TC) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
++			break;
++		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("SANTONI SDHCI: ADMA2 timeout mode=0x%02x st=0x%08x "
++			    "adma_err=0x%02x ps=0x%08x\n",
++			    mode, st, hc_rd8(SDHCI_ADMA_ERROR),
++			    hc_rd(SDHCI_PRESENT_STATE));
++			sdhci_recover();
++			return ETIMEDOUT;
++		}
++		santoni_udelay(1);
++	}
++
++	if (is_read) {
++		dma_sync(bytes, true);
+ 	}
+ 	return 0;
+ }
+@@ -2121,6 +2323,18 @@
+ 		    se.sec_count);
+ 		return EINVAL;
+ 	}
++	if (se.use_dma && buf == (void *)(se.dma + DMA_BOUNCE)) {
++		int err = sdhci_xfer_adma((uint32_t)lba, count, true, se.dma_mode);
++		if (err == 0) {
++			return 0;
++		}
++		printf("SANTONI SDHCI: ADMA2 read error %d at lba 0x%llx (%u blk); "
++		    "falling back to PIO\n", err, (unsigned long long)lba, count);
++		se.use_dma = false;
++		se.use_dma_wr = false;
++		hc_wr8(SDHCI_HOST_CONTROL,
++		    (uint8_t)(hc_rd8(SDHCI_HOST_CONTROL) & ~SDHCI_CTRL_DMA_MASK));
++	}
+ 	return sdhci_read_pio(count == 1 ? 17 : 18, (uint32_t)lba, count, buf);
+ }
+ 
+@@ -2145,6 +2359,15 @@
+ 		    "(device has %u sectors)\n", count, (unsigned long long)lba,
+ 		    se.sec_count);
+ 		return EINVAL;
++	}
++	if (se.use_dma_wr && buf == (const void *)(se.dma + DMA_BOUNCE)) {
++		int err = sdhci_xfer_adma((uint32_t)lba, count, false, se.dma_mode);
++		if (err == 0) {
++			return 0;
++		}
++		printf("SANTONI SDHCI: ADMA2 write error %d at lba 0x%llx (%u blk); "
++		    "falling back to PIO\n", err, (unsigned long long)lba, count);
++		se.use_dma_wr = false;
+ 	}
+ 	return sdhci_write_pio((uint32_t)lba, count, buf);
+ 
+@@ -2194,6 +2417,122 @@
+ }
+ 
+ /*
++ * Boot-time 3-stage ADMA2 verification: tries 32-bit ADMA2 (0x10, 8B desc)
++ * then 64-bit ADMA2 (0x18, 12B desc). Compares LBA 1 exact bytes, 16-block
++ * CRC32, and 1050-block (525 KiB, 17 descriptors) CRC32 against PIO, plus
++ * logs PIO vs ADMA2 microsecond timing.
++ */
++static void
++sdhci_probe_adma(void)
++{
++	int want_dma = 1, want_wr = 1;
++	uint32_t caps = hc_rd(SDHCI_CAPABILITIES);
++	uint32_t ref512[SDHCI_BLOCK / 4];
++	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
++	uint64_t t0, t_pio_ns = 0, t_dma_ns = 0;
++	uint32_t crc_pio16, crc_dma16, crc_pio_big, crc_dma_big;
++	uint8_t modes[2] = { SDHCI_CTRL_ADMA32, SDHCI_CTRL_ADMA64 };
++	int nmodes = (caps & SDHCI_CAN_64BIT) ? 2 : 1;
++	int err;
++
++	se.use_dma = false;
++	se.use_dma_wr = false;
++	se.dma_mode = 0;
++	(void)PE_parse_boot_argn("santonisdhci_dma", &want_dma, sizeof(want_dma));
++	(void)PE_parse_boot_argn("santonisdhci_dma_wr", &want_wr, sizeof(want_wr));
++	if (want_dma == 0) {
++		printf("SANTONI SDHCI: ADMA2 disabled by boot-arg\n");
++		return;
++	}
++	if (!(caps & SDHCI_CAN_DO_ADMA2) || se.dma_pa == 0 ||
++	    (se.dma_pa & 0xfffu) != 0 ||
++	    (se.dma_pa + BOUNCE_SIZE + ADMA_DESC_SIZE) > 0x100000000ull ||
++	    se.sec_count < 1050u) {
++		printf("SANTONI SDHCI: ADMA2 unavailable (caps=0x%08x pa=0x%llx)\n",
++		    caps, (unsigned long long)se.dma_pa);
++		return;
++	}
++
++	/* Reference PIO reads */
++	err = sdhci_read_pio(17, 1, 1, ref512);
++	if (err) {
++		printf("SANTONI SDHCI: ADMA2 probe PIO1 failed (%d)\n", err);
++		return;
++	}
++	err = sdhci_read_pio(18, 0, 16, bounce);
++	if (err) {
++		printf("SANTONI SDHCI: ADMA2 probe PIO16 failed (%d)\n", err);
++		return;
++	}
++	crc_pio16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
++
++	t0 = mach_absolute_time();
++	err = sdhci_read_pio(18, 0, 1050, bounce);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_pio_ns);
++	if (err) {
++		printf("SANTONI SDHCI: ADMA2 probe PIO1050 failed (%d)\n", err);
++		return;
++	}
++	crc_pio_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++
++	for (int m = 0; m < nmodes; m++) {
++		uint8_t mode = modes[m];
++
++		memset(bounce, 0x5a, SDHCI_BLOCK);
++		err = sdhci_xfer_adma(1, 1, true, mode);
++		if (err || memcmp(bounce, ref512, SDHCI_BLOCK) != 0) {
++			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 1-blk failed (err=%d)\n",
++			    mode, err);
++			continue;
++		}
++
++		memset(bounce, 0x5a, 16u * SDHCI_BLOCK);
++		err = sdhci_xfer_adma(0, 16, true, mode);
++		if (err) {
++			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 16-blk failed (%d)\n",
++			    mode, err);
++			continue;
++		}
++		crc_dma16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
++		if (crc_dma16 != crc_pio16) {
++			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 16-blk CRC mismatch "
++			    "(0x%08x vs 0x%08x)\n", mode, crc_dma16, crc_pio16);
++			continue;
++		}
++
++		memset(bounce, 0x5a, 1050u * SDHCI_BLOCK);
++		t0 = mach_absolute_time();
++		err = sdhci_xfer_adma(0, 1050, true, mode);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_dma_ns);
++		if (err) {
++			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 1050-blk failed (%d)\n",
++			    mode, err);
++			continue;
++		}
++		crc_dma_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++		if (crc_dma_big != crc_pio_big) {
++			printf("SANTONI SDHCI: ADMA2 mode=0x%02x 1050-blk CRC mismatch "
++			    "(0x%08x vs 0x%08x)\n", mode, crc_dma_big, crc_pio_big);
++			continue;
++		}
++
++		se.dma_mode = mode;
++		se.use_dma = true;
++		se.use_dma_wr = (want_wr != 0);
++		printf("SANTONI SDHCI: ADMA2 verified (mode=0x%02x caps=0x%08x "
++		    "pa=0x%llx wr=%d 525KiB PIO=%llu us ADMA2=%llu us crc=0x%08x)\n",
++		    mode, caps, (unsigned long long)se.dma_pa, se.use_dma_wr ? 1 : 0,
++		    (unsigned long long)(t_pio_ns / 1000u),
++		    (unsigned long long)(t_dma_ns / 1000u), crc_dma_big);
++		return;
++	}
++
++	hc_wr8(SDHCI_HOST_CONTROL,
++	    (uint8_t)(hc_rd8(SDHCI_HOST_CONTROL) & ~SDHCI_CTRL_DMA_MASK));
++	printf("SANTONI SDHCI: ADMA2 verify failed; staying on fast PIO\n");
++}
++
++/*
+  * Validate the GPT and look up both partitions we care about:
+  *  - "userdata" (or the emmcroot= override) becomes the BSD disk emmcroot0
+  *    (se.first_block / se.nblocks),
+@@ -2477,10 +2816,16 @@
+ 		 */
+ 		if (rd) {
+ 			lck_mtx_lock(&santoni_sdhci_lock);
+-			error = santoni_sdhci_read_blocks(se.first_block + lba,
+-			    blocks, bounce);
+-			if (!error && !user) {
+-				memcpy(vaddr + done, bounce + skip, want);
++			if (!se.use_dma && !user && !partial &&
++			    (((uintptr_t)(vaddr + done) & 3u) == 0)) {
++				error = santoni_sdhci_read_blocks(se.first_block + lba,
++				    blocks, vaddr + done);
++			} else {
++				error = santoni_sdhci_read_blocks(se.first_block + lba,
++				    blocks, bounce);
++				if (!error && !user) {
++					memcpy(vaddr + done, bounce + skip, want);
++				}
+ 			}
+ 			lck_mtx_unlock(&santoni_sdhci_lock);
+ 			if (!error && user) {
+@@ -2507,14 +2852,20 @@
+ 			}
+ 		} else {
+ 			lck_mtx_lock(&santoni_sdhci_lock);
+-			if (partial) {
+-				error = santoni_sdhci_read_blocks(se.first_block + lba,
+-				    blocks, bounce);
+-			}
+-			if (!error) {
+-				memcpy(bounce + skip, vaddr + done, want);
++			if (!se.use_dma_wr && !partial &&
++			    (((uintptr_t)(vaddr + done) & 3u) == 0)) {
+ 				error = santoni_sdhci_write_blocks(
+-				    se.first_block + lba, blocks, bounce);
++				    se.first_block + lba, blocks, vaddr + done);
++			} else {
++				if (partial) {
++					error = santoni_sdhci_read_blocks(
++					    se.first_block + lba, blocks, bounce);
++				}
++				if (!error) {
++					memcpy(bounce + skip, vaddr + done, want);
++					error = santoni_sdhci_write_blocks(
++					    se.first_block + lba, blocks, bounce);
++				}
+ 			}
+ 			lck_mtx_unlock(&santoni_sdhci_lock);
+ 		}
+@@ -2792,7 +3143,7 @@
+ 		printf("SANTONI SDHCI: no mapping for GCC sdcc1_apps\n");
+ 		return ENXIO;
+ 	}
+-	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE + ADMA_DESC_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+ 		printf("SANTONI SDHCI: no contiguous bounce buffer\n");
+@@ -2810,6 +3161,7 @@
+ 		error = sdhci_verify_highspeed_bus(se.sec_count);
+ 	}
+ 	if (!error) {
++		sdhci_probe_adma();
+ 		error = santoni_sdhci_find_partition(se.part);
+ 	}
+ 	lck_mtx_unlock(&santoni_sdhci_lock);

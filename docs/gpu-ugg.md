@@ -29,6 +29,9 @@ After initial EAGL bring-up, live testing on `xiaomi,ugg` resolved all remaining
 | `0240-ugg-eagl-surface-formats-diagnostics.patch` | Userspace EAGL / Shaders | `A008` / `LA08` / `RGhA` IOSurface formats, EAGL cross-thread context migration, QuartzCore shader & GLES2/3 uniform/slot compatibility |
 | `0241-ugg-gpu-pool-limits-reopen.patch` | Kernel GPU Clocks, Pool & Performance | **`GPLL3` Adreno 505 clock boost** from `19.2 MHz` XO → **451.2 MHz** (`L=47`, tunable via `santonigpu_mhz=`), **112 MiB** graphics pool, **512 BOs / 160 IBs** (eliminates Control Center `-7 E2BIG`), persistent 8 MiB snapshot pool, deferred single SMMU TLB flush, kernel stack-safety (`< 760 B` combined), clean session reopen & 60 Hz VSync pacing |
 | `0242-ugg-userspace-gpu-limits-recovery.patch` | Userspace Mesa / Freedreno / EAGL | Pooled mirror BOs, NEON surface staging, `SKIP_CLEAN` dirty tracking (fixes pink icons without full cache storms), 160-IB / 512-BO client limits, fast EAGL/Mesa cache & OOM recovery |
+| `0253-ugg-m1-zero-hitch-aks-log-cleanup.patch` | Kernel Display / AKS / Logs | `fShowHold` → `fRetireHold` leak fix in `vsyncFired()`, pre-allocated MDP5 scanout surface pool, `fZombies > 64` cap, `SweetKeyStore` sel `8`/`32` no-op, quiet console flags (`sweetakslog` / `sweethidlog` / `santonidiaglog` / `uggwcnss_log`), SPMI SID 1 fix |
+| `0254-ugg-m2-dual-bank-ram.patch` | Kernel MM / Dual-Bank DMA | Maps Low Bank (`0x10000000`, up to `1866 MiB`) alongside Upper Bank (`0x98000000`, up to `1408 MiB`) across the `[0x84a00000, 0x98000000)` XPU hole via 4K L3 leaves (`PTOV_TABLE_SIZE 12`), and expands `sgpu_dma_pa_allowed()` |
+| `0255-ugg-m3-zerocopy-display-eagl.patch` | Kernel + Userspace Zero-Copy Display | `SG_GFX_IMPORT_SURFACE` / `SG_GFX_SURFACE_FENCE` (`DRM_IOCTL_GEM_OPEN` + 64B `FD_DBG_NOTILE` pitchalign in Mesa + `santoni_st_bind_shared_texture_2d`), fence-gated `MDP5 RGB0` `directPresent()` scanout in `SweetFramebuffer` |
 
 ---
 
@@ -110,14 +113,14 @@ SANTONI GPU: RENDER RESULT pass=1 phase=12 error=0 submitted=2 completed=2 ... p
    ```
    This installs both dylibs under `/usr/local/lib/santoni-gpu-ui/<sha256>/`, creates `/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib` (used by patch `0232` for SpringBoard CoreImage CPU injection), and backs up `com.apple.backboardd.plist` to `.ugg-cpu.orig` before adding `DYLD_INSERT_LIBRARIES`.
 2. Sync the delta to `userdata` with `scripts/sync_userdata_diff.py`.
-3. Pack and RAM-boot the renderer image (**8 cores, 1 GiB RAM, 60 Hz, 451 MHz GPLL3 default**):
+3. Pack and RAM-boot the renderer image (**8 cores, 3.2 GiB dual-bank RAM (`1408 + 1866 MiB`), 60 Hz, 451 MHz GPLL3 default, quiet serial**):
    ```bash
    bash scripts/pack_ugg_boot.sh \
      --repo ../ios-santoni \
      --dtb ../ugg-pristine.dtb \
      --kernel /path/to/patched/kernel.development.santoni \
      --out ../ugg-ios-boot-gpu-gles.img \
-     --cpus 8 --mem-mb 1024 --hz 60 --log --gpu-mode 3 --gpu-renderer --gpu-fw ./ugg-gpu-fw
+     --cpus 8 --mem-mb 1408 --low-mb 1866 --hz 60 --gpu-mode 3 --gpu-renderer --gpu-fw ./ugg-gpu-fw
    fastboot boot ../ugg-ios-boot-gpu-gles.img
    ```
 4. **Instant Rollback to CPU Rendering:**

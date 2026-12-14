@@ -14,13 +14,13 @@ Tested on **Xiaomi Redmi Note 5A Prime (`ugg`, MSM8940, 4 GB RAM, 64 GB eMMC)**:
 |---|---|---|
 | Bare-metal shim & XNU 8796 | **Working** | Temporary RAM boot via `fastboot boot` (stock Android `boot` & `recovery` untouched) |
 | CPU / SMP & Clocks | **Working (`cpus=8`, 1.4/1.09 GHz)** | 8× Cortex-A53 (`cpu0..3` @ 1401.6 MHz + `cpu4..7` @ 1094.4 MHz, CCI 400 MHz) via `patches/0234-ugg-shim-cluster0-pll-boost.patch` |
-| RAM Expansion | **Working (`1024 MiB`)** | 1 GiB active XNU RAM + bumped GPU DMA ceiling (`patches/0235-ugg-ram-gpu-dma-ceiling.patch`) |
+| RAM Expansion | **Working (`1408 MiB` + `1866 MiB` dual-bank = `3274 MiB`)** | Dual-bank MSM8940 RAM (`0x98000000` upper + `0x10000000` low) across `[0x84a00000, 0x98000000)` XPU hole (`patches/0235`, `0254`) |
 | Internal eMMC 5.1 (`7824900.sdhci`) | **Working (50 MHz 8-bit HS RW)** | 2× eMMC speedup (`50 MHz` 8-bit HS, `patches/0236-ugg-emmc-50mhz-hs.patch`); mounts 16 GiB HFS+ rootfs on `userdata` (`mmcblk0p48`) |
-| Display (`720×1280` 24-bpp BGR) | **Working (`60 Hz`)** | Continuous splash framebuffer at `0x90001000`, native `720×1280 @ 60 Hz` `AppleCLCD` presentation, full iOS animations ON |
+| Display (`720×1280` 24-bpp BGR) | **Working (`60 Hz`, zero-hitch scanout)** | Continuous splash framebuffer at `0x90001000`, `vsyncFired()` `fShowHold -> fRetireHold`, boot-time pre-allocated scanout pool (`0253`), MDP5 `RGB0` zero-copy EAGL direct scanout (`0255`), full iOS animations ON |
 | Touchscreen | **Working** | FocalTech (`0x38`) priority + Goodix GT9xx (`0x5d`/`0x14`) fallback (`patches/0231-ugg-goodix-gt9xx-touch.patch`) |
 | Physical Buttons | **Working** | Power (`PM8937 PON 0x810` bit 0), Vol Down (bit 1), Vol Up (`TLMM GPIO 91` active-low) |
 | iOS 16.7.16 UI & Activation | **Working** | `launchd`, 43 `dyld_shared_cache` slices, `backboardd`, `SpringBoard`, auto-skipped Setup.app (`com.apple.purplebuddy.plist`), native `mobileactivationd` activation, 48 stock wallpapers (`720p` `logicalScreenClass='any'`), offline `.ipa` sideloading |
-| Adreno 505 GPU | **Working Live (`451 MHz GPLL3`, 60 Hz)** | Hardware-accelerated OpenGL ES 2+3 UI live on screen via `libsantoni-eagl.dylib` + Mesa freedreno (`backboardd`) & SpringBoard CoreImage CPU fallback; `GPLL3` boosted live to **451.2 MHz** (`L=47`), 112 MiB pool / 512 BOs / 160 IBs / persistent 8 MiB snap pool, verified **9,900+ frames / 14,616 submits** with **0 errors & 0 crashes** (`patches/0232`, `0233`, `0239`–`0242`) |
+| Adreno 505 GPU | **Working Live (`451 MHz GPLL3`, 60 Hz, Zero-Copy)** | Hardware-accelerated OpenGL ES 2+3 UI via `libsantoni-eagl.dylib` + Mesa freedreno (`backboardd`) & SpringBoard CoreImage CPU fallback; `GPLL3` boosted live to **451.2 MHz** (`L=47`), 112 MiB pool / 512 BOs / 160 IBs, dual-bank DMA (`0254`), zero-copy `MDP5 RGB0` scanout + `SG_GFX_IMPORT_SURFACE` / `SG_GFX_SURFACE_FENCE` (`0255`) |
 | WCN3680 / Pronto Wi-Fi | **In Progress (Stage 1–2 + Iris RF + CBC Verified on HW)** | GCC CE1 clocks, TZ PIL (`PAS_INIT_IMAGE`, `PAS_MEM_SETUP`, 7 ELF segments @ `0x8e300000`, `PAS_AUTH_AND_RESET(id=6) rc=0`), 5-wire TLMM (`GPIO 76..80`), all 5 RPM-SMD Iris RF rails + clock (`L5 1.8V`, `L7 1.8V`, `L9 3.3V`, `L19 1.3V`, `rf_clk2`), all 11 SMD edge-6 channels (`WCNSS_CTRL`, `WLAN_CTRL`), and Cold Boot Calibration (`WCNSS_CBC_COMPLETE_IND`) **verified live on HW** (`patches/0238-ugg-wcnss-probe.patch`); next: `WCNSS_CTRL` NV download + `WLAN_CTRL HAL_START` / DXE |
 | USB Networking (`ue0` ECM) | **Experimental** | ChipIdea USB ECM probe (`192.168.7.2/24`, `patches/0237-ugg-chipidea-usb-ecm.patch`) — HS bus reset verified, EP0 setup debugging pending |
 | Audio / Cellular | **Not working** | No audio or baseband drivers yet |
@@ -45,7 +45,8 @@ ios-ugg/
 ├── .gitignore
 ├── docs/
 │   ├── hardware-ugg.md                        # MSM8940 / xiaomi,ugg memory, MMIO & partition map
-│   └── gpu-ugg.md                             # Adreno 505 GPU bring-up ladder & sweet-ported GLES/EAGL guide
+│   ├── gpu-ugg.md                             # Adreno 505 GPU bring-up ladder & sweet-ported GLES/EAGL guide
+│   └── metal-and-ipa-ugg.md                   # Adreno 505 Metal userland/kernel, unsigned IPA installer & App Store hook
 ├── patches/
 │   ├── 0231-ugg-goodix-gt9xx-touch.patch               # FocalTech-priority + Goodix GT9xx fallback touch driver
 │   ├── 0232-ugg-gpu-springboard-coreimage-dyld.patch   # backboardd + SpringBoard GPU dylib injection & dyld policy
@@ -58,13 +59,27 @@ ios-ugg/
 │   ├── 0239-ugg-gpu-quartzcore-raster.patch            # QuartzCore flush-only 0x46, GLES 2+3 raster/IR3/descriptor rules
 │   ├── 0240-ugg-eagl-surface-formats-diagnostics.patch # A008/LA08/RGhA surfaces, EAGL thread migration & QuartzCore shaders
 │   ├── 0241-ugg-gpu-pool-limits-reopen.patch           # 451 MHz GPLL3 GPU boost, 112 MiB pool, 512 BOs, 160 IBs, snap pool
-│   └── 0242-ugg-userspace-gpu-limits-recovery.patch    # Pooled mirror BOs, NEON surface staging, SKIP_CLEAN, fast Mesa cache
+│   ├── 0242-ugg-userspace-gpu-limits-recovery.patch    # Pooled mirror BOs, NEON surface staging, SKIP_CLEAN, fast Mesa cache
+│   ├── 0250-ugg-audio-adsp-wcd.patch                   # WCD/ADSP audio HAL & kernel support
+│   ├── 0251-ugg-gpu-cpu-rtc-mdp-perf.patch             # GPU/CPU/RTC/MDP perf improvements
+│   ├── 0252-ugg-mdp5-flip-cci-audio-gpu-opt.patch      # MDP5 flip/CCI/audio/GPU tuning
+│   ├── 0253-ugg-m1-zero-hitch-aks-log-cleanup.patch    # M1: fRetireHold leak fix, pre-alloc scanout pool, AKS no-ops, quiet log flags
+│   ├── 0254-ugg-m2-dual-bank-ram.patch                 # M2: dual-bank MSM8940 RAM (0x10000000 low + 0x98000000 upper), dual-bank GPU DMA
+│   ├── 0255-ugg-m3-zerocopy-display-eagl.patch         # M3: zero-copy MDP5 RGB0 directPresent & SG_GFX_IMPORT_SURFACE / FENCE
+│   ├── 0256-ugg-gpu-multiclient-app-dyld.patch         # Opt-in multi-client SantoniGraphics & Metal/AppStore dyld injection
+│   └── 0257-ugg-gpu-a505-compute-admission.patch       # Opt-in Adreno 505 compute PM4/register/state/IR3 admission
+├── tools/
+│   ├── ugg-metal/                                      # Mesa 25.0.7 AIR->NIR->ir3 (A505) + UggMetalDevice + loader
+│   ├── ugg-ipa/                                        # Unsigned IPA ad-hoc signer, entitlements, backup/restore & IPAInstaller.app
+│   └── ugg-store/                                      # App Store AMS unblock hook (libugg.store.dylib) & ugg_store_test
 ├── tests/
 │   ├── test_ugg_features.py                            # Host verification for 0235–0238 kernel patches
 │   ├── test_ugg_goodix.c                               # Standalone simulated Goodix GT9xx I2C-slave unit test
 │   ├── test_ugg_gpu_fixes.c                            # Standalone host C/UBSan test for XR10, wrapped ABGR & LRU budget
 │   ├── test_ugg_gpu_kernel.c                           # Kernel raster/IR3/PM4/descriptor contract tests (C)
 │   ├── test_ugg_gpu_kernel.py                          # Host Clang O0/O2/UBSan runner for 0239 kernel GPU contracts
+│   ├── test_ugg_metal_kernel.c                         # Kernel multi-client (0256) & A505 compute (0257) contract tests (C)
+│   ├── test_ugg_metal_kernel.py                        # Host Clang O0/O2/ASan+UBSan runner for 0256/0257 kernel contracts
 │   └── test_ugg_gpu_packaging.py                       # Firmware SGPUA505, ADT injection, patch apply & cmdline unit tests
 └── scripts/
     ├── apply_ugg_gpu_patches.sh                        # Stage/apply/revert all ugg kernel, shim & userspace patches onto ios-santoni
@@ -112,10 +127,10 @@ bash scripts/pack_ugg_boot.sh \
   --dtb /path/to/ugg-pristine.dtb \
   --kernel /path/to/kernel.development.santoni \
   --out ./ugg-ios-boot.img \
-  --cpus 8 --mem-mb 1024 --hz 60 \
+  --cpus 8 --mem-mb 1408 --low-mb 1866 --hz 60 \
   --gpu-mode 3 --gpu-fw /path/to/gpu_fw --gpu-renderer
 ```
-Use `--log` only when debugging (writes 4 MiB ring buffer to `system` — restore `system_head8m.img` afterward with `scripts/pull_system_log.py`).
+Default boot uses quiet logging (`serial=0`); pass `--log` (`serial=3 -v sweetlog=1`), `--verbose`, or `--diag` (`sweetakslog=1 sweethidlog=1 santonidiaglog=1 uggwcnss_log=1`) only when debugging (and restore `system_head8m.img` with `scripts/pull_system_log.py` after `--log`).
 
 ### 5. Flash `userdata` & RAM-Boot iOS 16
 > **Warning:** Writing `iosroot.img` to `userdata` (`mmcblk0p48`) replaces Android's `/data` partition. Back up personal data first.

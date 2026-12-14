@@ -1,0 +1,248 @@
+From: UGG GPU Team <ugg@local>
+Subject: [PATCH 0259] ugg/gpu: zero-copy GPU/CPU dcache coherency and fence wait on CPU present/lock
+
+Fixes alternating-frame graphical glitches and stale-cache icon/surface artifacts
+on MSM8940 (non-coherent Adreno 505 DMA) while preserving backboardd's 2-surface
+swapchain release behavior on default surface 1 (sid=1):
+1. Gate every CPU surface read in AppleCLCD::present(), AppleCLCD::directPresent()
+   (flipFrom fallback), and IOSurfaceRootUserClient::trapLock() on
+   santoni_gpu_graphics_wait_seq() + sweet_dcache_flush() (dc civac) when
+   gpuWritten is set.
+2. Run sweet_dcache_flush() (dc civac) after bzero() on scanout pool slots and
+   default buffer creation, on SG_GFX_IMPORT_SURFACE, and on
+   IOSurfaceRootUserClient::trapUnlock() for any GPU-imported or scanout surface
+   so dirty CPU lines never evict over GPU output and GPU samplers always see
+   fresh CPU writes even under SKIP_CLEAN.
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -43,12 +43,13 @@
+ 	int                       scanoutSlot;  /* pool slot, -1 when not from the pool */
+ 	uint32_t                  gpuFenceSeq;  /* last GPU sequence rendering to this surface */
+ 	bool                      gpuWritten;   /* DRAM holds latest GPU frame (skip CPU dc cvac) */
++	bool                      gpuImported;  /* imported into non-coherent GPU VA space */
+ 	OSDictionary             *values;       /* IOSurfaceSetValue & co. */
+ 	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
+ 	uint32_t                  wrapDelta;    /* wrapped client memory: where it starts in its first page */
+ 	bool                      wrapped;      /* memory is a prepared range of a task (IOSurfaceWrapClient*) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; gpuFenceSeq = 0; gpuWritten = false; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; gpuFenceSeq = 0; gpuWritten = false; gpuImported = false; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -87,6 +88,7 @@
+ uint32_t sweet_surface_get_gpu_fence(SweetSurface *surface);
+ void     sweet_surface_set_gpu_fence(uint32_t id, uint32_t seq);
+ bool     sweet_surface_is_gpu_written(SweetSurface *surface);
++void     sweet_surface_mark_gpu_imported(SweetSurface *surface);
+ }
+ 
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -46,6 +46,11 @@
+ #include <libkern/c++/OSSerialize.h>
+ #include <sys/proc.h>
+ 
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern "C" bool santoni_gpu_graphics_wait_seq(uint32_t seq);
++#endif
++
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
+@@ -153,6 +158,7 @@
+ 			break;
+ 		}
+ 		bzero(cmem->getBytesNoCopy(), sz);
++		sweet_dcache_flush((vm_offset_t)(uintptr_t)cmem->getBytesNoCopy(), (unsigned)sz);
+ 		sweet_scanout_pool[i] = cmem;
+ 		sweet_scanout_pool_pa[i] = pa;
+ 		ready++;
+@@ -412,6 +418,7 @@
+ 		return NULL;
+ 	}
+ 	bzero(mem->getBytesNoCopy(), s->allocSize);
++	sweet_dcache_flush((vm_offset_t)(uintptr_t)mem->getBytesNoCopy(), s->allocSize);
+ 	s->memory = mem;
+ 	/* cached: the compositor writes every pixel, a WC mapping would crawl */
+ 	s->mapCache = kIOMapDefaultCache;
+@@ -923,6 +930,7 @@
+ 				uintptr_t va = s->kernelAddress();
+ 				if (va != 0) {
+ 					bzero((void *)va, s->allocSize);
++					sweet_dcache_flush((vm_offset_t)va, s->allocSize);
+ 				}
+ 				if (!sweet_surface_publish(s)) {
+ 					ret = kIOReturnNoResources;
+@@ -1457,6 +1465,21 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	uint32_t gseq = sweet_surface_get_gpu_fence(s);
++	if (gseq != 0) {
++		(void)santoni_gpu_graphics_wait_seq(gseq);
++	}
++	if (sweet_surface_is_gpu_written(s) && !s->wrapped &&
++	    s->memory != NULL && s->offset < s->memory->getLength()) {
++		uintptr_t va = s->kernelAddress();
++		if (va != 0) {
++			uint64_t avail = s->memory->getLength() - s->offset;
++			uint64_t span = (s->allocSize > 0 && s->allocSize < avail) ? s->allocSize : avail;
++			sweet_dcache_flush((vm_offset_t)(va + s->offset), (unsigned)span);
++		}
++	}
++#endif
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -1475,6 +1498,15 @@
+ 	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
+ 		__atomic_store_n(&s->gpuWritten, false, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&s->gpuFenceSeq, 0u, __ATOMIC_RELEASE);
++		if ((__atomic_load_n(&s->gpuImported, __ATOMIC_ACQUIRE) || s->scanoutPhys != 0) &&
++		    !s->wrapped && s->memory != NULL && s->offset < s->memory->getLength()) {
++			uintptr_t va = s->kernelAddress();
++			if (va != 0) {
++				uint64_t avail = s->memory->getLength() - s->offset;
++				uint64_t span = (s->allocSize > 0 && s->allocSize < avail) ? s->allocSize : avail;
++				sweet_dcache_flush((vm_offset_t)(va + s->offset), (unsigned)span);
++			}
++		}
+ 	}
+ 	s->release();
+ 	return ret;
+@@ -1503,6 +1535,14 @@
+ 	return surface ? __atomic_load_n(&surface->gpuWritten, __ATOMIC_ACQUIRE) : false;
+ }
+ 
++extern "C" void
++sweet_surface_mark_gpu_imported(SweetSurface *surface)
++{
++	if (surface != NULL) {
++		__atomic_store_n(&surface->gpuImported, true, __ATOMIC_RELEASE);
++	}
++}
++
+ /*
+  * The framework drops a surface in two steps: trap 4 under its cache lock,
+  * trap 5 after it. A lookup in between must get a view of its own (not "you
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -72,6 +72,7 @@
+ class OSDictionary;
+ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #if defined(SWEET)
+@@ -1310,22 +1311,26 @@
+ 		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
+ 			uintptr_t va = s->kernelAddress();
+ 			if (va != 0) {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++				uint32_t gseq = sweet_surface_get_gpu_fence(s);
++				if (gseq != 0) {
++					(void)santoni_gpu_graphics_wait_seq(gseq);
++				}
++#endif
+ 				if (fMdp5Rgb0 && !ox && !oy && s->bytesPerRow >= fWidth * 4 &&
+ 				    (s->bytesPerRow & 0xfu) == 0 &&
+ 				    s->pixelFormat == SWEET_FB_FORMAT_BGRA) {
+-#if defined(ARM64_BOARD_CONFIG_SANTONI)
+-					uint32_t gseq = sweet_surface_get_gpu_fence(s);
+-					if (gseq != 0) {
+-						(void)santoni_gpu_graphics_wait_seq(gseq);
+-					}
+-#endif
+ 					if (!sweet_surface_is_gpu_written(s)) {
+-						sweet_dcache_clean((vm_offset_t)(va + s->offset),
++						sweet_dcache_flush((vm_offset_t)(va + s->offset),
+ 						    (unsigned)((uint64_t)fHeight * s->bytesPerRow));
+ 					}
+ 					scanFrom(pa, s->bytesPerRow);
+ 					fScanDirect = true;
+ 				} else if (fFlip[0] != NULL) {
++					if (sweet_surface_is_gpu_written(s)) {
++						sweet_dcache_flush((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow),
++						    (unsigned)((uint64_t)fHeight * s->bytesPerRow));
++					}
+ 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+ 					    s->bytesPerRow);
+ 				} else {
+@@ -1545,6 +1550,18 @@
+ 						IOLog("SWEET FB: direct-bgr24%s swap %u surface %u %ux%u bpr %u\n",
+ 						    fScalePanel ? "-scaled" : "", get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
+ 					}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++					{
++						uint32_t gseq = sweet_surface_get_gpu_fence(s);
++						if (gseq != 0) {
++							(void)santoni_gpu_graphics_wait_seq(gseq);
++						}
++						if (sweet_surface_is_gpu_written(s)) {
++							sweet_dcache_flush((vm_offset_t)(src + s->offset),
++							    (unsigned)(end - s->offset));
++						}
++					}
++#endif
+ 					uint64_t bt0 = mach_absolute_time();
+ 					if (fScalePanel) {
+ 						sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
+@@ -1646,6 +1663,20 @@
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++			{
++				uint32_t gseq = sweet_surface_get_gpu_fence(s);
++				if (gseq != 0) {
++					(void)santoni_gpu_graphics_wait_seq(gseq);
++				}
++				if (sweet_surface_is_gpu_written(s)) {
++					uint64_t startOff = (uint64_t)s->offset + (uint64_t)sy * s->bytesPerRow;
++					if (last > startOff) {
++						sweet_dcache_flush((vm_offset_t)(src + startOff), (unsigned)(last - startOff));
++					}
++				}
++			}
++#endif
+ 			if (sx == 0 && dx == 0 && (uint32_t)w == dstW && s->bytesPerRow == dstStride) {
+ 				memcpy((void *)(dst + (uint64_t)dy * dstStride),
+ 				    (const void *)(src + s->offset + (uint64_t)sy * dstStride),
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -27,6 +27,7 @@
+ #include "../../../bsd/dev/santoni_gpu_pm4.h"
+ #include "../../../bsd/dev/santoni_gpu_raster_batch.h"
+ extern ppnum_t pmap_find_phys(pmap_t,addr64_t);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ }
+ #include "SweetSurface.h"
+ 
+@@ -701,6 +702,9 @@
+                 }
+             }
+         }
++        if (pa_ok) {
++            sweet_dcache_flush((vm_offset_t)kva, bytes);
++        }
+         IOLockLock(gfx.lock);
+         if (fClosed || fTask!=owner_task || (fTask!=gfx.owner && !(fMultiClient && gfx.metal_enabled)) || !gfx.claimed ||
+             gfx.core.closed || gfx.core.quarantined) {
+@@ -750,6 +754,7 @@
+         sgpu_graphics_memory mem={(uint8_t *)kva,ext_pa,(uintptr_t)&gfx.leases[slot],pages};
+         uint32_t handle=sgpu_graphics_import(&gfx.core,owner,bytes,flags,&mem);
+         if (handle && sgpu_graphics_info(&gfx.core,owner,handle,&info)) {
++            sweet_surface_mark_gpu_imported(s);
+             output[0]=handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=handle;
+             result=kIOReturnSuccess;
+         } else {

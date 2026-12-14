@@ -1,0 +1,631 @@
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+index 765934a..ed6dc76 100644
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -113,8 +113,7 @@ bool sgpu_memory_validate(const struct sgpu_memory *m)
+ {
+     if (!m || !m->va || ((uintptr_t)m->va & (SGPU_PAGE - 1))) return false;
+     for (unsigned i = 0; i < SGPU_POOL_PAGES; i++) {
+-        if ((m->pa[i] & (SGPU_PAGE - 1)) || m->pa[i] < SGPU_DMA_MIN ||
+-            m->pa[i] >= SGPU_DMA_END) return false;
++        if (!sgpu_dma_pa_allowed(m->pa[i])) return false;
+         for (unsigned j = 0; j < i; j++) if (m->pa[i] == m->pa[j]) return false;
+     }
+     return true;
+@@ -1997,12 +1996,12 @@ static SG_RENDER_FN bool sgpu_render_memory_valid(const struct sgpu_render_memor
+         sgpu_render_overlap(m->pa, m->pages * sizeof(uint64_t), m->pixels, pb)) return false;
+     for (unsigned i = 0; i < SGPU_RENDER_TABLE_PAGES; i++) {
+         uint64_t pa = m->table_pa[i];
+-        if ((pa & (SGPU_PAGE - 1)) || pa < SGPU_DMA_MIN || pa >= SGPU_DMA_END) return false;
++        if (!sgpu_dma_pa_allowed(pa)) return false;
+         for (unsigned j = 0; j < i; j++) if (pa == m->table_pa[j]) return false;
+     }
+     for (unsigned i = 0; i < m->pages; i++) {
+         uint64_t pa = m->pa[i];
+-        if ((pa & (SGPU_PAGE - 1)) || pa < SGPU_DMA_MIN || pa >= SGPU_DMA_END) return false;
++        if (!sgpu_dma_pa_allowed(pa)) return false;
+         for (unsigned j = 0; j < i; j++) if (pa == m->pa[j]) return false;
+         for (unsigned j = 0; j < SGPU_RENDER_TABLE_PAGES; j++) if (pa == m->table_pa[j]) return false;
+     }
+@@ -2644,7 +2643,7 @@ static bool __attribute__((noinline)) sgpu_ui_image_valid(const struct sgpu_ui_i
+         sgpu_render_overlap(s->va,s->bytes,session_core.p.memory.va,SGPU_POOL_BYTES)) return false;
+     for (unsigned i=0;i<s->pages;i++) {
+         uint64_t pa=s->pa[i];
+-        if ((pa & (SGPU_PAGE-1)) || pa<SGPU_DMA_MIN || pa>SGPU_DMA_END-SGPU_PAGE) return false;
++        if (!sgpu_dma_pa_allowed(pa)) return false;
+         for (unsigned j=0;j<i;j++) if (pa==s->pa[j]) return false;
+         if (sgpu_ui_reserved(pa)) return false;
+     }
+@@ -2961,6 +2960,7 @@ bool __attribute__((noinline)) sgpu_graphics_hw_legacy_reserved(uint64_t pa)
+     for (unsigned i=0;i<SGPU_POOL_PAGES;i++)if(pa==sgpu_graphics_hw.old_pa[i])return true;
+     for (unsigned i=0;i<SGPU_RENDER_TABLE_PAGES;i++)if(pa==sgpu_graphics_hw.owned.table_pa[i])return true;
+     for (unsigned i=0;i<SGPU_RENDER_LIVE_PAGES;i++)if(pa==sgpu_graphics_hw.owned_pa[i])return true;
++    if (pa >= SGPU_XPU_HOLE_BASE && pa < SGPU_XPU_HOLE_END) return true;
+     return false;
+ }
+ bool __attribute__((noinline)) sgpu_graphics_hw_reserved(uint64_t pa)
+@@ -3161,8 +3161,7 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_change(uint32_t va,const
+     if(expected[first+pages])return false;
+     for(unsigned i=0;i<pages;i++) {
+         if(pa) {
+-            if(expected[first+i] || (pa[i]&(SGPU_PAGE-1)) || pa[i]<SGPU_DMA_MIN ||
+-                pa[i]>SGPU_DMA_END-SGPU_PAGE)return false;
++            if(expected[first+i] || !sgpu_dma_pa_allowed(pa[i]))return false;
+         } else if(!expected[first+i])return false;
+     }
+     struct probe *p=&session_core.p;struct sgpu_report *saved=p->report;p->report=&sgpu_graphics_hw.report;
+diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
+index 161e7e3..d6785c9 100644
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -13,8 +13,15 @@
+ #define SGPU_FW_HEADER 32u
+ #define SGPU_CHIPID 0x05000500u
+ #define SGPU_GMEM_BYTES 139264u
+-#define SGPU_DMA_MIN 0x98000000ull
++#define SGPU_DMA_MIN 0x10000000ull
+ #define SGPU_DMA_END 0x100000000ull
++#define SGPU_XPU_HOLE_BASE 0x84a00000ull
++#define SGPU_XPU_HOLE_END  0x98000000ull
++static inline bool sgpu_dma_pa_allowed(uint64_t pa)
++{
++    return (pa & (SGPU_PAGE - 1u)) == 0 && pa >= SGPU_DMA_MIN && pa <= SGPU_DMA_END - SGPU_PAGE &&
++        !(pa >= SGPU_XPU_HOLE_BASE && pa < SGPU_XPU_HOLE_END);
++}
+ #define SGPU_VA_BASE 0x01000000u
+ #define SGPU_PM4_VA (SGPU_VA_BASE + 0x00000u)
+ #define SGPU_PFP_VA (SGPU_VA_BASE + 0x10000u)
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index 3a699aa..d7a822e 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -89,8 +89,7 @@ bool CLIENT_FN sgpu_graphics_init(struct sgpu_graphics *c, uint64_t owner,
+     uint32_t va_pages=wide?SGPU_GRAPHICS_WIDE_PAGES:SGPU_RENDER_MAX_PAGES;
+     /* Caller supplies fresh, zeroed state. Reinitialization could lose leases. */
+     if (c->initialized || c->retained_pages || c->owner ||
+-        (ops->fence_pa&(SGPU_PAGE-1)) || ops->fence_pa<SGPU_DMA_MIN ||
+-        ops->fence_pa>SGPU_DMA_END-SGPU_PAGE || !ops->reserved_pa(ops->ctx,ops->fence_pa) ||
++        !sgpu_dma_pa_allowed(ops->fence_pa) || !ops->reserved_pa(ops->ctx,ops->fence_pa) ||
+         !ops->idle(ops->ctx) || ops->faulted(ops->ctx) ||
+         ops->pte(ops->ctx,base)!=(ops->fence_pa|CLIENT_PTE_RW)) return false;
+     for (uint32_t i=1;i<va_pages;i++)
+@@ -144,7 +143,7 @@ static bool CLIENT_FN sgpu_graphics_memory_valid(const struct sgpu_graphics *c,
+     }
+     for (uint32_t i=0;i<pages;i++) {
+         uint64_t pa=m->pa[i];
+-        if ((pa&(SGPU_PAGE-1)) || pa<SGPU_DMA_MIN || pa>SGPU_DMA_END-SGPU_PAGE ||
++        if (!sgpu_dma_pa_allowed(pa) ||
+             c->ops.page_pa(c->ops.ctx,m,i)!=pa) return false;
+     }
+     return true;
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 646cf2b..494cb7f 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4576,6 +4576,45 @@ santoni_smd_send(const void *data, uint32_t len)
+ 	return true;
+ }
+ 
++static void
++santoni_dump_smem_ram_table(void)
++{
++	size_t sz = 0;
++	vm_offset_t p = santoni_smem_item(402u, &sz);
++	if (!p || sz < 16u) {
++		printf("SANTONI SMEM402: not found (p=%#lx sz=%zu)\n", (unsigned long)p, sz);
++		return;
++	}
++	uint32_t magic0 = *(volatile uint32_t *)(p + 0);
++	uint32_t magic1 = *(volatile uint32_t *)(p + 4);
++	uint32_t version = *(volatile uint32_t *)(p + 8);
++	uint32_t count = *(volatile uint32_t *)(p + 12);
++	printf("SANTONI SMEM402: sz=%zu magic=%08x/%08x ver=%u count=%u\n",
++	    sz, magic0, magic1, version, count);
++	if (count > 16u) {
++		count = 16u;
++	}
++	uint32_t esz = (version >= 1u && sz >= 16u + count * 40u) ? 40u : 16u;
++	for (uint32_t i = 0; i < count && (16u + (i + 1u) * esz) <= sz; i++) {
++		vm_offset_t e = p + 16u + (vm_offset_t)i * esz;
++		if (esz == 40u) {
++			uint64_t addr = *(volatile uint64_t *)(e + 0);
++			uint64_t len = *(volatile uint64_t *)(e + 8);
++			uint32_t type = *(volatile uint32_t *)(e + 16);
++			uint32_t cat = *(volatile uint32_t *)(e + 20);
++			printf("SANTONI SMEM402[%u]: addr=%#llx len=%#llx type=%u cat=%u\n",
++			    i, (unsigned long long)addr, (unsigned long long)len, type, cat);
++		} else {
++			uint32_t addr = *(volatile uint32_t *)(e + 0);
++			uint32_t len = *(volatile uint32_t *)(e + 4);
++			uint32_t type = *(volatile uint32_t *)(e + 8);
++			uint32_t cat = *(volatile uint32_t *)(e + 12);
++			printf("SANTONI SMEM402[%u]: addr=%#x len=%#x type=%u cat=%u\n",
++			    i, addr, len, type, cat);
++		}
++	}
++}
++
+ static bool
+ santoni_smd_open_channel(void)
+ {
+@@ -4592,6 +4631,7 @@ santoni_smd_open_channel(void)
+ 			printf("SANTONI RPM: MMIO mapping failed\n");
+ 			return false;
+ 		}
++		santoni_dump_smem_ram_table();
+ 		/*
+ 		 * The RPM answers over SMD and then raises GIC SPI 168 to
+ 		 * signal the AP; XNU has no handler, and the unhandled
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index d52de54..5fed2b9 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -165,7 +165,7 @@ static bool __attribute__((noinline)) gfx_pool_init(gfx_pool *p,uint32_t pages,b
+     if (!p->bytes || ((uintptr_t)p->bytes&(SGPU_PAGE-1))) return false;
+     for (uint32_t i=0;i<pages;i++) {
+         p->pa[i]=(uint64_t)pmap_find_phys(kernel_pmap,(addr64_t)(uintptr_t)(p->bytes+i*SGPU_PAGE))<<12;
+-        if (p->pa[i]<SGPU_DMA_MIN || p->pa[i]>SGPU_DMA_END-SGPU_PAGE || sgpu_graphics_hw_reserved(p->pa[i])) return false;
++        if (!sgpu_dma_pa_allowed(p->pa[i]) || sgpu_graphics_hw_reserved(p->pa[i])) return false;
+     }
+     return true;
+ }
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index caa2c8a..499ea3b 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -94,7 +94,7 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+-#define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
++#define SWEET_SURFACE_WIRED_MAX         (2560ull << 20)
+ 
+ /* Pre-allocated MDP5 scanout pool: 6 contiguous 720x1280 @ 3072-stride buffers (22.5 MiB)
+  * allocated once at boot so runtime allocations never trigger vm_page_find_contiguous(). */
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6edfeef..91fb1fa 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -168,6 +168,7 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
+ 
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramBase;
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramSize;
++extern pmap_paddr_t sweet_low_base, sweet_low_end;
+ 
+ SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
+ #ifdef XNU_ENABLE_PROCESSOR_EXIT
+@@ -525,6 +526,33 @@ arm_init(
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
++	{
++		DTEntry low_chosen = NULL;
++		unsigned long const *low_base_prop = NULL;
++		unsigned long const *low_size_prop = NULL;
++		unsigned int low_dt_size = 0;
++		int lowdram_on = 1;
++		PE_parse_boot_argn("lowdram", &lowdram_on, sizeof(lowdram_on));
++		if (lowdram_on != 0 &&
++		    SecureDTLookupEntry(NULL, "/chosen", &low_chosen) == kSuccess &&
++		    SecureDTGetProperty(low_chosen, "dram-low-base", (void const **)&low_base_prop, &low_dt_size) == kSuccess &&
++		    low_dt_size >= sizeof(uint64_t) &&
++		    SecureDTGetProperty(low_chosen, "dram-low-size", (void const **)&low_size_prop, &low_dt_size) == kSuccess &&
++		    low_dt_size >= sizeof(uint64_t)) {
++			uint64_t lb = *low_base_prop;
++			uint64_t ls = *low_size_prop;
++			const uint64_t twig = (2ULL << 20);
++			if (ls > 0 && lb <= UINT64_MAX - ls) {
++				uint64_t a = (lb + twig - 1ULL) & ~(twig - 1ULL);
++				uint64_t b = (lb + ls) & ~(twig - 1ULL);
++				if (b > a && b <= args->physBase && a >= 0x10000000ULL) {
++					sweet_low_base = (pmap_paddr_t)a;
++					sweet_low_end = (pmap_paddr_t)b;
++				}
++			}
++		}
++	}
++
+ 	sweet_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
+ 	sweet_early_mark(15, "arm_vm_init returned");
+@@ -656,6 +684,9 @@ arm_init(
+ 
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
++	if (sweet_low_end > sweet_low_base) {
++		gDramSize += (uint64_t)(sweet_low_end - sweet_low_base);
++	}
+ 
+ 	/*
+ 	 * Initialize the stack protector for all future calls
+ 	 * to C code. Since kernel_bootstrap() eventually
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 724ba17..6c32a4e 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -397,6 +397,7 @@ unsigned int    free_two_page_size_tt_max MARK_AS_PMAP_DATA;
+ tt_free_entry_t *free_tt_list MARK_AS_PMAP_DATA;
+ unsigned int    free_tt_count MARK_AS_PMAP_DATA;
+ unsigned int    free_tt_max MARK_AS_PMAP_DATA;
++static pmap_paddr_t sweet_low_avail MARK_AS_PMAP_DATA = 0;
+ 
+ #define TT_FREE_ENTRY_NULL      ((tt_free_entry_t *) 0)
+ 
+@@ -2204,7 +2205,8 @@ pmap_bootstrap(
+ 
+ 	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+ 
+-	vm_first_phys = gPhysBase;
++	vm_first_phys = (sweet_low_end > sweet_low_base) ? sweet_low_base : gPhysBase;
++	sweet_low_avail = sweet_low_base;
+ 	vm_last_phys = trunc_page(avail_end);
+ 
+ 	queue_init(&map_pmap_list);
+@@ -2599,6 +2601,9 @@ initialize_ram_ranges(void)
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+ 	avail_page_count = atop(end - first);
++	if (sweet_low_end > sweet_low_avail) {
++		avail_page_count += atop(sweet_low_end - sweet_low_avail);
++	}
+ 
+ 	need_ram_ranges_init = false;
+ }
+@@ -2620,7 +2625,8 @@ pmap_free_pages_span(
+ 	if (need_ram_ranges_init) {
+ 		initialize_ram_ranges();
+ 	}
+-	return (unsigned int)atop(avail_end - first_avail);
++	pmap_paddr_t lowest = (sweet_low_avail < sweet_low_end) ? sweet_low_avail : first_avail;
++	return (unsigned int)atop(avail_end - lowest);
+ }
+ 
+ 
+@@ -2641,6 +2647,13 @@ pmap_next_page(
+ 		initialize_ram_ranges();
+ 	}
+ 
++	if (sweet_low_avail < sweet_low_end) {
++		*pnum = (ppnum_t)atop(sweet_low_avail);
++		sweet_low_avail += PAGE_SIZE;
++		assert(avail_page_count > 0);
++		--avail_page_count;
++		return TRUE;
++	}
+ 
+ 	if (first_avail != avail_end) {
+ 		*pnum = (ppnum_t)atop(first_avail);
+@@ -2685,7 +2698,7 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object);
++	_vm_object_allocate((sweet_low_end > sweet_low_base) ? (vm_object_size_t)(vm_last_phys - vm_first_phys) : mem_size, pmap_object);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+@@ -7446,6 +7459,10 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ 	if (ptoa(last) < vm_first_phys) {
+ 		return FALSE;
+ 	}
++	if ((sweet_low_end > sweet_low_base) &&
++	    (ptoa(first) >= sweet_low_end) && (ptoa(last) < (pmap_paddr_t)gPhysBase)) {
++		return FALSE;
++	}
+ 
+ 	return TRUE;
+ }
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index d8592c4..c3ffd3f 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -630,8 +630,10 @@ pmap_data_bootstrap(void)
+ 	const uint32_t num_ptd_pages = ptd_root_table_n_ptds / ptd_per_page;
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+-	/* Number of VM pages that span all of kernel-managed memory. */
+-	const unsigned int npages = (unsigned int)atop(mem_size);
++	/* Number of VM pages that span all of kernel-managed memory (including any dual-bank hole). */
++	pmap_paddr_t span_first = (sweet_low_end > sweet_low_base) ? sweet_low_base : (pmap_paddr_t)gPhysBase;
++	pmap_paddr_t span_last = trunc_page(avail_end);
++	const unsigned int npages = (unsigned int)atop(span_last - span_first);
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1222,7 +1224,7 @@ pmap_enqueue_pages(vm_page_t mem)
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - vm_first_phys);
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1545,7 +1547,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, (pa - vm_first_phys));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index 2883f63..f600c5b 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -61,6 +61,8 @@
+  * pages (usually iBoot carved out memory or I/O).
+  */
+ extern pmap_paddr_t vm_first_phys, vm_last_phys;
++extern pmap_paddr_t sweet_low_base, sweet_low_end;
++extern unsigned long gPhysBase;
+ 
+ /**
+  * Return whether the given address represents a kernel-managed physical page.
+@@ -74,7 +76,14 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	if ((pa < vm_first_phys) || (pa >= vm_last_phys)) {
++		return false;
++	}
++	if ((sweet_low_end > sweet_low_base) &&
++	    (pa >= sweet_low_end) && (pa < (pmap_paddr_t)gPhysBase)) {
++		return false;
++	}
++	return true;
+ }
+ 
+ /**
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 84edbe4..a0ed8a8 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -341,6 +341,9 @@ SECURITY_READ_ONLY_LATE(vm_offset_t)     static_memory_end;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    avail_start;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    avail_end;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    real_avail_end;
++SECURITY_READ_ONLY_LATE(pmap_paddr_t)    sweet_low_base = 0;
++SECURITY_READ_ONLY_LATE(pmap_paddr_t)    sweet_low_end = 0;
++SECURITY_READ_ONLY_LATE(vm_size_t)       sweet_upper_size = 0;
+ SECURITY_READ_ONLY_LATE(unsigned long)   real_phys_size;
+ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_base = (vm_map_address_t)0;
+ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
+@@ -362,7 +365,7 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE 12
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+@@ -376,7 +379,8 @@ phystokv(pmap_paddr_t pa)
+ 			return pa - ptov_table[i].pa + ptov_table[i].va;
+ 		}
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	vm_size_t upper_bound = sweet_upper_size ? sweet_upper_size : real_phys_size;
++	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= upper_bound))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -401,7 +405,8 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ 	if (*max_len > len) {
+ 		*max_len = len;
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	vm_size_t upper_bound = sweet_upper_size ? sweet_upper_size : real_phys_size;
++	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= upper_bound))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -1514,6 +1519,40 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	++ptov_index;
+ }
+ 
++static void
++arm_vm_physmap_add_bank(ptov_table_entry *temp_ptov_table, pmap_paddr_t base_pa, vm_size_t len)
++{
++	if (len == 0 || base_pa == 0) {
++		return;
++	}
++	assert(ptov_index > 0 && ptov_index < PTOV_TABLE_SIZE);
++	assert((base_pa & ARM_TT_TWIG_OFFMASK) == 0 && (len & ARM_TT_TWIG_OFFMASK) == 0);
++	vm_map_address_t va_start = ROUND_TWIG(temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len);
++	assert((va_start + len) <= physmap_end);
++	temp_ptov_table[ptov_index].pa = base_pa;
++	temp_ptov_table[ptov_index].va = va_start;
++	temp_ptov_table[ptov_index].len = len;
++	++ptov_index;
++
++	for (vm_size_t off = 0; off < len; off += ARM_TT_TWIG_SIZE) {
++		tt_entry_t *tte2 = arm_kva_to_tte(va_start + off);
++		assert(tte2 != NULL && ((*tte2 & ARM_TTE_TYPE_MASK) == 0));
++		pt_entry_t *ppte = (pt_entry_t *)alloc_ptpage(FALSE);
++		bzero(ppte, ARM_PGBYTES);
++		for (unsigned i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
++			pmap_paddr_t pa = base_pa + off + ((pmap_paddr_t)i * ARM_PGBYTES);
++			pt_entry_t ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE |
++			    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | ARM_PTE_AP(AP_RWNA) |
++			    ARM_PTE_NX | ARM_PTE_PNX;
++#if __ARM_KERNEL_PROTECT__
++			ptmp |= ARM_PTE_NG;
++#endif
++			ppte[i] = ptmp;
++		}
++		*tte2 = pa_to_tte(kvtophys((vm_offset_t)ppte)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++	}
++}
++
+ #if XNU_MONITOR
+ 
+ SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
+@@ -1576,6 +1615,10 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, 0);
+ 
++	if (sweet_low_end > sweet_low_base) {
++		arm_vm_physmap_add_bank(temp_ptov_table, sweet_low_base, (vm_size_t)(sweet_low_end - sweet_low_base));
++	}
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1612,6 +1655,10 @@ arm_vm_physmap_init(boot_args *args)
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ #endif
+ 
++	if (sweet_low_end > sweet_low_base) {
++		arm_vm_physmap_add_bank(temp_ptov_table, sweet_low_base, (vm_size_t)(sweet_low_end - sweet_low_base));
++	}
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1898,27 +1945,34 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
++	sweet_upper_size = (vm_size_t)(((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase);
++	if (sweet_low_end <= sweet_low_base || sweet_low_end > gPhysBase) {
++		sweet_low_base = 0;
++		sweet_low_end = 0;
++	}
++	vm_size_t low_size = (sweet_low_end > sweet_low_base) ? (vm_size_t)(sweet_low_end - sweet_low_base) : 0;
+ #if KASAN
+-	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
++	real_phys_size = args->memSize + low_size + (shadow_ptop - shadow_pbase);
+ #else
+-	real_phys_size = args->memSize;
++	real_phys_size = args->memSize + low_size;
+ #endif
+-	/*
+-	 * Ensure the physical region we specify for the VM to manage ends on a
+-	 * software page boundary.  Note that the software page size (PAGE_SIZE)
+-	 * may be a multiple of the hardware page size specified in ARM_PGBYTES.
+-	 * We must round the reported memory size down to the nearest PAGE_SIZE
+-	 * boundary to ensure the VM does not try to manage a page it does not
+-	 * completely own.  The KASAN shadow region, if present, is managed entirely
+-	 * in units of the hardware page size and should not need similar treatment.
+-	 */
+-	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
++	gPhysSize = mem_size = sweet_upper_size + low_size;
+ 
+-	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++	mem_actual = args->memSizeActual ? (args->memSizeActual + low_size) : mem_size;
+ 
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+-		mem_size = memory_size;
+-		max_mem_actual = memory_size;
++		if (sweet_upper_size >= memory_size) {
++			sweet_upper_size = (vm_size_t)(memory_size & ~PAGE_MASK);
++			sweet_low_base = sweet_low_end = 0;
++			low_size = 0;
++		} else {
++			vm_size_t keep_low = (vm_size_t)((memory_size - sweet_upper_size) & ~((vm_size_t)ARM_TT_TWIG_OFFMASK));
++			sweet_low_end = sweet_low_base + keep_low;
++			low_size = keep_low;
++		}
++		mem_size = sweet_upper_size + low_size;
++		gPhysSize = mem_size;
++		max_mem_actual = mem_size;
+ 	} else {
+ 		max_mem_actual = mem_actual;
+ 	}
+@@ -2022,11 +2076,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
+ 	bzero(cpu_tte, ARM_PGBYTES);
+-	avail_end = gPhysBase + mem_size;
++	avail_end = gPhysBase + sweet_upper_size;
+ 	assert(!(avail_end & PAGE_MASK));
+ 
+ #if KASAN
+-	real_avail_end = gPhysBase + real_phys_size;
++	real_avail_end = gPhysBase + sweet_upper_size + (shadow_ptop - shadow_pbase);
+ #else
+ 	real_avail_end = avail_end;
+ #endif
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 6394730..7849293 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1435,7 +1435,12 @@ pmap_startup(
+ 	mem_sz = pmap_free_pages() * (uint64_t)PAGE_SIZE;
+ #endif /* defined(__arm64__) */
+ 	mem_sz += round_page(virtual_space_start) - virtual_space_start;        /* Account for any slop */
+-	npages = (uint_t)(mem_sz / (PAGE_SIZE + sizeof(*vm_pages)));    /* scaled to include the vm_page_ts */
++	if (pmap_free_pages_span() > pmap_free_pages()) {
++		/* Discontiguous dual-bank physmap keeps vm_pages[] 1:1 indexed by (ppn - vm_first_phys_ppnum). */
++		npages = pmap_free_pages_span();
++	} else {
++		npages = (uint_t)(mem_sz / (PAGE_SIZE + sizeof(*vm_pages)));    /* scaled to include the vm_page_ts */
++	}
+ 
+ 
+ 	vm_pages = (vm_page_t) pmap_steal_freeable_memory(npages * sizeof *vm_pages);
+@@ -1535,7 +1540,10 @@ pmap_startup(
+ 
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
+ 	vm_pages_count = 0;
+-	for (i = 0; i < npages; i++) {
++	unsigned int actual_pages_count = 0;
++	unsigned int scan_cnt = 0;
++	unsigned int idx = 0;
++	for (i = 0; scan_cnt < npages; scan_cnt++) {
+ 		/* Did we run out of pages? */
+ 		if (!pmap_next_page(&phys_page)) {
+ 			break;
+@@ -1552,12 +1560,23 @@ pmap_startup(
+ 		}
+ 
+ #if defined(__arm64__)
+-		if (i == 0) {
++		if (scan_cnt == 0) {
+ 			vm_first_phys_ppnum = phys_page;
+ 			patch_low_glo_vm_page_info((void *)vm_page_array_beginning_addr,
+ 			    (void *)vm_page_array_ending_addr, vm_first_phys_ppnum);
+ 		}
+-#endif /* defined(__arm64__) */
++		idx = (unsigned int)(phys_page - vm_first_phys_ppnum);
++		assert(idx < npages);
++		while (i < idx) {
++			bzero(&vm_pages[i], sizeof(vm_pages[i]));
++			vm_pages[i].vmp_wire_count = 1;
++			vm_pages[i].vmp_q_state = VM_PAGE_NOT_ON_Q;
++			vm_pages[i].vmp_error = TRUE;
++			i++;
++		}
++#else
++		idx = i;
++#endif
+ 
+ #if defined(__x86_64__)
+ 		/* The x86 clump freeing code requires increasing ppn's to work correctly */
+@@ -1565,16 +1584,19 @@ pmap_startup(
+ 			assert(phys_page > vm_pages[i - 1].vmp_phys_page);
+ 		}
+ #endif
+-		++vm_pages_count;
+-		vm_page_init(&vm_pages[i], phys_page, FALSE);
++		vm_pages_count = idx + 1;
++		actual_pages_count++;
++		vm_page_init(&vm_pages[idx], phys_page, FALSE);
+ 		if (fill) {
+ 			fillPage(phys_page, fillval);
+ 		}
+ 		if (vm_himemory_mode) {
+-			vm_page_release_startup(&vm_pages[i]);
++			vm_page_release_startup(&vm_pages[idx]);
+ 		}
++		i = idx + 1;
+ 	}
+-	vm_page_pages = vm_pages_count; /* used to report to user space */
++	vm_pages_count = i;
++	vm_page_pages = actual_pages_count; /* used to report to user space */
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {

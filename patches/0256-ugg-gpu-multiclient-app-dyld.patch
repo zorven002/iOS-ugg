@@ -1,0 +1,586 @@
+Subject: [PATCH] ugg: multi-client SantoniGraphics & per-app Metal dyld loader
+
+Opt-in via boot-arg `santonigpu_metal=1` (off by default, zero behavior change
+for existing boots):
+- Per-client BO ownership (`owner_tag`) and up to 16 concurrent GPU clients in
+  sgpu_graphics (backboardd + third-party apps), with strict BO isolation,
+  concurrent cross-client SweetSurface imports, and per-client teardown on exit.
+- Admits third-party app processes for SantoniGraphics + dyld library insertion
+  and injects `/usr/local/lib/ugg-metal/libugg.metal-loader.dylib` in kern_exec.c.
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -12,10 +12,27 @@
+ _Static_assert(SGPU_GRAPHICS_WIDE_VA==0x08000000u,"separate Santoni guest VA");
+ _Static_assert(SGPU_GRAPHICS_MAX_PAGES+SGPU_GRAPHICS_BOS+1u<=SGPU_GRAPHICS_WIDE_PAGES,"owned buffers and guards fit");
+ 
++static bool CLIENT_FN sgpu_graphics_has_client(const struct sgpu_graphics *c, uint64_t owner)
++{
++    if (!c || !owner) return false;
++    if (owner == c->owner) return true;
++    for (unsigned i = 0; i < SGPU_GRAPHICS_MAX_CLIENTS; i++)
++        if (c->clients[i] == owner) return true;
++    return false;
++}
+ static bool CLIENT_FN sgpu_graphics_admitted(const struct sgpu_graphics *c, uint64_t owner)
+ {
+     return c && c->initialized && !c->closed && !c->quarantined &&
+-        owner && owner == c->owner;
++        sgpu_graphics_has_client(c, owner);
++}
++bool CLIENT_FN sgpu_graphics_add_client(struct sgpu_graphics *c, uint64_t owner)
++{
++    if (!c || !c->initialized || c->closed || c->quarantined || !owner) return false;
++    if (sgpu_graphics_has_client(c, owner)) return true;
++    for (unsigned i = 0; i < SGPU_GRAPHICS_MAX_CLIENTS; i++) {
++        if (!c->clients[i]) { c->clients[i] = owner; c->client_count++; return true; }
++    }
++    return false;
+ }
+ static inline uint32_t sgpu_graphics_ht_hash(uint32_t handle)
+ {return (handle*2654435761u)>>20;}
+@@ -96,7 +113,7 @@
+         if (ops->pte(ops->ctx,base+i*SGPU_PAGE)) return false;
+     ops->invalidate_fence(ops->ctx);
+     if (ops->fence(ops->ctx)) return false;
+-    memset(c,0,sizeof(*c));c->ops=*ops;c->owner=owner;
++    memset(c,0,sizeof(*c));c->ops=*ops;c->owner=owner;c->clients[0]=owner;c->client_count=1u;
+     c->va_base=base;c->va_pages=va_pages;
+     c->physical_pages=wide?SGPU_GRAPHICS_MAX_PAGES:SGPU_GRAPHICS_PAGES;
+     c->bo_bytes=wide?SGPU_GRAPHICS_WIDE_BO_BYTES:SGPU_RENDER_BO_BYTES;
+@@ -149,7 +166,7 @@
+     return true;
+ }
+ static uint32_t CLIENT_FN sgpu_graphics_allocate(struct sgpu_graphics *c,
+-    uint32_t bytes, uint32_t flags, bool private_ib)
++    uint64_t owner_tag, uint32_t bytes, uint32_t flags, bool private_ib)
+ {
+     if (!bytes || bytes>c->bo_bytes || (flags!=SGPU_GRAPHICS_RO && flags!=SGPU_GRAPHICS_RW) ||
+         c->active || !c->next_handle || c->next_handle>=0x7fffffffu) return 0;
+@@ -166,7 +183,7 @@
+     if (!sgpu_graphics_memory_valid(c,&m,pages)) {c->ops.release(c->ops.ctx,&m);return 0;}
+     uint32_t handle=c->next_handle++;
+     struct sgpu_graphics_bo *b=&c->bo[slot];
+-    *b=(struct sgpu_graphics_bo){.memory=m,.handle=handle,.bytes=bytes,.first=first,
++    *b=(struct sgpu_graphics_bo){.memory=m,.owner_tag=private_ib?0u:owner_tag,.handle=handle,.bytes=bytes,.first=first,
+         .pages=pages,.physical=physical,.flags=flags,.live=true,.private_ib=private_ib};
+     sgpu_graphics_ht_insert(c,handle,slot);
+     for (uint32_t i=0;i<pages;i++) {
+@@ -194,7 +211,7 @@
+ }
+ uint32_t CLIENT_FN sgpu_graphics_new(struct sgpu_graphics *c, uint64_t owner, uint32_t bytes, uint32_t flags)
+ {
+-    return sgpu_graphics_admitted(c,owner)?sgpu_graphics_allocate(c,bytes,flags,false):0;
++    return sgpu_graphics_admitted(c,owner)?sgpu_graphics_allocate(c,owner,bytes,flags,false):0;
+ }
+ uint32_t CLIENT_FN sgpu_graphics_import(struct sgpu_graphics *c, uint64_t owner, uint32_t bytes,
+     uint32_t flags, const struct sgpu_graphics_memory *m)
+@@ -211,6 +228,7 @@
+     if (va_k>UINTPTR_MAX-length || pa_k>UINTPTR_MAX-pa_length ||
+         (va_k<pa_k+pa_length && pa_k<va_k+length)) return 0;
+     for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live) {
++        if (c->bo[i].imported && c->bo[i].owner_tag!=owner) continue;
+         uintptr_t old=(uintptr_t)c->bo[i].memory.va,ob=(uintptr_t)c->bo[i].pages*SGPU_PAGE;
+         if (va_k<old+ob && old<va_k+length) return 0;
+     }
+@@ -223,7 +241,7 @@
+     if (slot==SGPU_GRAPHICS_BOS || first==c->va_pages) return 0;
+     uint32_t handle=c->next_handle++;
+     struct sgpu_graphics_bo *b=&c->bo[slot];
+-    *b=(struct sgpu_graphics_bo){.memory=*m,.handle=handle,.bytes=bytes,.first=first,
++    *b=(struct sgpu_graphics_bo){.memory=*m,.owner_tag=owner,.handle=handle,.bytes=bytes,.first=first,
+         .pages=pages,.physical=0,.flags=flags,.live=true,.imported=true};
+     sgpu_graphics_ht_insert(c,handle,slot);
+     for (uint32_t i=0;i<pages;i++) c->va_used[first+i]=1;
+@@ -248,7 +266,7 @@
+ {
+     if (!out || !sgpu_graphics_admitted(c,owner)) return false;
+     const struct sgpu_graphics_bo *b=sgpu_graphics_lookup_const(c,handle);
+-    if (b && !b->private_ib) {
++    if (b && !b->private_ib && b->owner_tag==owner) {
+         *out=(struct sgpu_graphics_range){handle,c->va_base+b->first*SGPU_PAGE,b->bytes,b->flags};
+         return true;
+     }
+@@ -285,7 +303,7 @@
+     if (!out || !bytes || !sgpu_graphics_admitted(c,owner) || c->active) return false;
+     if (!c->ops.ready(c->ops.ctx)) return sgpu_graphics_fail(c,SG_GRAPHICS_OFF);
+     struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,handle);
+-    if (!b || b->private_ib || offset>b->bytes || bytes>b->bytes-offset || !sgpu_graphics_bo_valid(c,b)) return false;
++    if (!b || b->private_ib || b->owner_tag!=owner || offset>b->bytes || bytes>b->bytes-offset || !sgpu_graphics_bo_valid(c,b)) return false;
+     c->ops.invalidate(c->ops.ctx,b->memory.va+offset,bytes);*out=b->memory.va+offset;
+     return true;
+ }
+@@ -310,7 +328,7 @@
+ {
+     if (!sgpu_graphics_admitted(c,owner) || c->active) return false;
+     struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,handle);
+-    return b && !b->private_ib && sgpu_graphics_retire(c,b);
++    return b && !b->private_ib && b->owner_tag==owner && sgpu_graphics_retire(c,b);
+ }
+ static bool CLIENT_FN sgpu_graphics_snapshot_bo(struct sgpu_graphics *c, uint32_t src_handle,
+     struct sgpu_graphics_bo *source, uint32_t *snapshot_sources, struct sgpu_graphics_snapshot *snapshots,
+@@ -350,7 +368,7 @@
+             if (old && !sgpu_graphics_retire(c,old)) return false;
+             c->snap_pool[index]=0;free_slot=index;
+         }
+-        handle=sgpu_graphics_allocate(c,snap_bytes,SGPU_GRAPHICS_RO,true);
++        handle=sgpu_graphics_allocate(c,0u,snap_bytes,SGPU_GRAPHICS_RO,true);
+         if (!handle && !c->quarantined) {
+             for (uint32_t j=index;j<SGPU_GRAPHICS_IBS;j++) {
+                 if (!c->snap_pool[j]) continue;
+@@ -359,7 +377,7 @@
+                 c->snap_pool[j]=0;
+             }
+             free_slot=index;
+-            handle=sgpu_graphics_allocate(c,snap_bytes,SGPU_GRAPHICS_RO,true);
++            handle=sgpu_graphics_allocate(c,0u,snap_bytes,SGPU_GRAPHICS_RO,true);
+         }
+         if (!handle) return false;
+         c->snap_pool[free_slot]=handle;
+@@ -409,7 +427,7 @@
+         c->submit_skip_clean[i]=(handles[i]&0x80000000u)?1u:0u;
+         ids[i]=handles[i]&~0x80000000u;
+         struct sgpu_graphics_bo *bo=sgpu_graphics_lookup(c,ids[i]);
+-        if (!bo || bo->private_ib || bo->seen_gen==gen) return 0;
++        if (!bo || bo->private_ib || bo->owner_tag!=owner || bo->seen_gen==gen) return 0;
+         if (!sgpu_graphics_bo_valid(c,bo)) return 0;
+         bo->seen_gen=gen;
+         bo->gpu_written=false;
+@@ -521,14 +539,33 @@
+     if (c && c->initialized && owner && owner==c->owner && error && error<=SG_GRAPHICS_OFF)
+         sgpu_graphics_fail(c,error);
+ }
++bool CLIENT_FN sgpu_graphics_close_client(struct sgpu_graphics *c, uint64_t owner)
++{
++    if (!c || !c->initialized || !owner || c->closed || !sgpu_graphics_has_client(c,owner)) return false;
++    if (c->quarantined || (c->active && !sgpu_graphics_wait(c,owner,c->active))) {
++        if (c->client_count<=1u) c->closed=true;
++        return false;
++    }
++    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live && !c->bo[i].private_ib && c->bo[i].owner_tag==owner)
++        if (!sgpu_graphics_retire(c,&c->bo[i])) {c->closed=true;return false;}
++    for (unsigned i=0;i<SGPU_GRAPHICS_MAX_CLIENTS;i++) if (c->clients[i]==owner) {
++        c->clients[i]=0;if (c->client_count) c->client_count--;break;
++    }
++    if (c->owner==owner) {
++        c->owner=0;
++        for (unsigned i=0;i<SGPU_GRAPHICS_MAX_CLIENTS;i++) if (c->clients[i]) {c->owner=c->clients[i];break;}
++    }
++    if (c->client_count==0u) {
++        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live)
++            if (!sgpu_graphics_retire(c,&c->bo[i])) {c->closed=true;return false;}
++        memset(c->bo_ht,0,sizeof(c->bo_ht));
++        memset(c->snap_pool,0,sizeof(c->snap_pool));c->snapshot_count=0;c->submit_nb=0;
++        c->closed=true;
++    }
++    return true;
++}
+ bool CLIENT_FN sgpu_graphics_close(struct sgpu_graphics *c, uint64_t owner)
+ {
+-    if (!c || !c->initialized || !owner || owner!=c->owner || c->closed) return false;
+-    if (c->quarantined || (c->active && !sgpu_graphics_wait(c,owner,c->active))) {c->closed=true;return false;}
+-    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live)
+-        if (!sgpu_graphics_retire(c,&c->bo[i])) {c->closed=true;return false;}
+-    memset(c->bo_ht,0,sizeof(c->bo_ht));
+-    memset(c->snap_pool,0,sizeof(c->snap_pool));c->snapshot_count=0;c->submit_nb=0;
+-    c->closed=true;return true;
++    return sgpu_graphics_close_client(c,owner);
+ }
+ #endif
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -26,6 +26,7 @@
+ #define SGPU_GRAPHICS_RO 1u
+ #define SGPU_GRAPHICS_RW 2u
+ #define SGPU_GRAPHICS_WAIT_READS 30001u
++#define SGPU_GRAPHICS_MAX_CLIENTS 16u
+ 
+ struct sgpu_graphics_memory {
+     uint8_t *va;
+@@ -35,6 +36,7 @@
+ };
+ struct sgpu_graphics_bo {
+     struct sgpu_graphics_memory memory;
++    uint64_t owner_tag;
+     uint32_t handle, bytes, first, pages, physical, flags, last_sequence, seen_gen, snap_gen, snap_idx;
+     bool live, private_ib, exposed, quarantine, cleaned_once, gpu_written, pte_verified, imported;
+ };
+@@ -103,6 +105,8 @@
+ struct sgpu_graphics {
+     struct sgpu_graphics_ops ops;
+     uint64_t owner;
++    uint64_t clients[SGPU_GRAPHICS_MAX_CLIENTS];
++    uint32_t client_count;
+     struct sgpu_graphics_bo bo[SGPU_GRAPHICS_BOS];
+     uint64_t pa[SGPU_GRAPHICS_MAX_PAGES];
+     uint8_t physical_used[SGPU_GRAPHICS_MAX_PAGES], va_used[SGPU_GRAPHICS_WIDE_PAGES];
+@@ -137,5 +141,7 @@
+ /* Adapter's asynchronous fault/publication failure; first error never changes. */
+ void sgpu_graphics_abort(struct sgpu_graphics *, uint64_t, uint32_t);
+ void sgpu_graphics_mark_written(struct sgpu_graphics *, uint32_t);
++bool sgpu_graphics_add_client(struct sgpu_graphics *, uint64_t);
++bool sgpu_graphics_close_client(struct sgpu_graphics *, uint64_t);
+ bool sgpu_graphics_close(struct sgpu_graphics *, uint64_t);
+ #endif
+diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_uapi.h
+--- a/bsd/dev/santoni_gpu_graphics_uapi.h
++++ b/bsd/dev/santoni_gpu_graphics_uapi.h
+@@ -13,6 +13,10 @@
+ #define SGPU_GRAPHICS_CLIENT_ADMIN 0u
+ #define SGPU_GRAPHICS_CLIENT_RENDERER 1u
+ #define SGPU_GRAPHICS_CLIENT_OBSERVER 2u
++#define SGPU_GRAPHICS_CLIENT_APP 3u
++#define SGPU_GRAPHICS_CAP_GLES (1ull<<0)
++#define SGPU_GRAPHICS_CAP_COMPUTE (1ull<<1)
++#define SGPU_GRAPHICS_CAP_MULTICLIENT (1ull<<2)
+ #define SGPU_GRAPHICS_RENDERER_STATUS_WORDS 5u
+ /* Fixed pointer-free transport. Only the requested prefix may be nonzero. */
+ struct sgpu_graphics_wire_ib { uint32_t handle,offset,bytes; };
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5598,6 +5598,76 @@
+ 	    strcmp(exe, "/System/Library/CoreServices/iconservicesagent") == 0 ||
+ 	    strncmp(exe, "/Applications/", 14) == 0;
+ }
++
++static bool
++ugg_exec_has_appex(const char *p)
++{
++	for (; *p; p++) {
++		if (p[0] == '.' && strncmp(p, ".appex/", 7) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Opt-in Metal app loader + App Store AMS unblock hook (santonigpu_metal=1 / santonigpu_store=1). */
++static const char *
++ugg_exec_dyld_insert(struct image_params *imgp)
++{
++	static int metal_req = -1, store_req = -1;
++
++	if (metal_req < 0) {
++		int mode = 0, render = 0, ui = 0, graphics = 0, raster = 0, gles = 0, renderer = 0, metal = 0, store = 0;
++		PE_parse_boot_argn("santonigpu", &mode, sizeof(mode));
++		PE_parse_boot_argn("santonigpu_render", &render, sizeof(render));
++		PE_parse_boot_argn("santonigpu_ui", &ui, sizeof(ui));
++		PE_parse_boot_argn("santonigpu_graphics", &graphics, sizeof(graphics));
++		PE_parse_boot_argn("santonigpu_raster", &raster, sizeof(raster));
++		PE_parse_boot_argn("santonigpu_gles", &gles, sizeof(gles));
++		PE_parse_boot_argn("santonigpu_renderer", &renderer, sizeof(renderer));
++		PE_parse_boot_argn("santonigpu_metal", &metal, sizeof(metal));
++		PE_parse_boot_argn("santonigpu_store", &store, sizeof(store));
++		metal_req = (mode == 3 && render == 1 && ui == 0 &&
++		    graphics == 1 && raster == 1 && gles == 1 && renderer == 1 && metal == 1);
++		store_req = (metal_req || store == 1);
++	}
++	bool wants_ui = ugg_exec_wants_gpu_loader(imgp);
++	if (imgp->ip_strings == NULL) {
++		return NULL;
++	}
++	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	bool is_store_daemon = store_req && (
++	    strcmp(exe, "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored") == 0 ||
++	    strcmp(exe, "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored") == 0);
++	if (is_store_daemon) {
++		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/ugg-store/libugg.store.dylib";
++	}
++	bool is_store_app = store_req && strcmp(exe, "/Applications/AppStore.app/AppStore") == 0;
++	bool is_app = !ugg_exec_has_appex(exe) && (
++	    strncmp(exe, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++	    strncmp(exe, "/var/containers/Bundle/Application/", 35) == 0 ||
++	    strncmp(exe, "/Applications/", 14) == 0 ||
++	    strcmp(exe, "/usr/local/bin/ugg_metal_test") == 0);
++	if (is_store_app) {
++		if (wants_ui && metal_req) {
++			return "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib:/usr/local/lib/ugg-metal/libugg.metal-loader.dylib:/usr/local/lib/ugg-store/libugg.store.dylib";
++		}
++		if (wants_ui) {
++			return "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib:/usr/local/lib/ugg-store/libugg.store.dylib";
++		}
++		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/ugg-store/libugg.store.dylib";
++	}
++	if (wants_ui) {
++		if (metal_req && is_app) {
++			return "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib:/usr/local/lib/ugg-metal/libugg.metal-loader.dylib";
++		}
++		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib";
++	}
++	if (metal_req && is_app) {
++		return "DYLD_INSERT_LIBRARIES=/usr/local/lib/ugg-metal/libugg.metal-loader.dylib";
++	}
++	return NULL;
++}
+ #endif
+ 
+ __attribute__((noinline))
+@@ -5774,11 +5844,9 @@
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+-	if (ugg_exec_wants_gpu_loader(imgp)) {
+-		static const char loader[] =
+-		    "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib";
+-
+-		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(loader), UIO_SYSSPACE, TRUE);
++	const char *ugg_loader = ugg_exec_dyld_insert(imgp);
++	if (ugg_loader != NULL) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ugg_loader), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
+@@ -5788,7 +5856,7 @@
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+-		printf("UGG GPU: injecting UI loader into %s\n", imgp->ip_strings + strlen(EXECUTABLE_KEY));
++		printf("UGG DYLD: injecting %s into %s\n", ugg_loader + 22, imgp->ip_strings + strlen(EXECUTABLE_KEY));
+ 	}
+ #endif
+ 
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -50,7 +50,7 @@
+ static struct {
+     IOLock *lock;
+     task_t owner;
+-    bool claimed,pools_ready,raster_enabled,gles_enabled,renderer_enabled;
++    bool claimed,pools_ready,raster_enabled,gles_enabled,renderer_enabled,metal_enabled;
+     gfx_pool user,commands;
+     gfx_lease leases[SGPU_GRAPHICS_BOS];
+     sgpu_graphics core;
+@@ -135,10 +135,67 @@
+     return allowed;
+ }
+ 
++static bool gfx_path_has_appex(const char *p)
++{
++    for(;*p;p++) if(p[0]=='.' && strncmp(p,".appex/",7)==0) return true;
++    return false;
++}
++static bool __attribute__((noinline)) gfx_metal_app_task(proc_t process)
++{
++    if(!process || proc_pid(process)<=0)return false;
++    uid_t uid=proc_getuid(process);
++    if(uid!=501 && uid!=0)return false;
++    vnode_t executable=proc_getexecutablevnode(process);
++    if(!executable)return false;
++    bool allowed=false;
++    if(vnode_vtype(executable)==VREG) {
++        mount_t mp=vnode_mount(executable);
++        if(mp && (vfs_flags(mp)&MNT_ROOTFS)) {
++            char path[MAXPATHLEN];
++            int length=(int)sizeof(path);
++            if(vn_getpath(executable,path,&length)==0 && !gfx_path_has_appex(path)) {
++                if((uid==501 && (strncmp(path,"/private/var/containers/Bundle/Application/",43)==0 ||
++                   strncmp(path,"/var/containers/Bundle/Application/",35)==0 ||
++                   strncmp(path,"/Applications/",14)==0)) ||
++                   strcmp(path,"/usr/local/bin/ugg_metal_test")==0)
++                    allowed=true;
++            }
++        }
++    }
++    vnode_put(executable);
++    return allowed;
++}
++static bool __attribute__((noinline)) gfx_store_daemon_task(proc_t process)
++{
++    if(!process || proc_pid(process)<=0)return false;
++    vnode_t executable=proc_getexecutablevnode(process);
++    if(!executable)return false;
++    bool allowed=false;
++    if(vnode_vtype(executable)==VREG) {
++        mount_t mp=vnode_mount(executable);
++        if(mp && (vfs_flags(mp)&MNT_ROOTFS)) {
++            char path[MAXPATHLEN];
++            int length=(int)sizeof(path);
++            if(vn_getpath(executable,path,&length)==0) {
++                if(strcmp(path,"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored")==0 ||
++                   strcmp(path,"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored")==0 ||
++                   strcmp(path,"/Applications/AppStore.app/AppStore")==0)
++                    allowed=true;
++            }
++        }
++    }
++    vnode_put(executable);
++    return allowed;
++}
+ static bool __attribute__((noinline)) gfx_dyld_allowed_task(proc_t process)
+ {
+     if(gfx_renderer_task(current_task()))return true;
+-    return gfx_ui_cpu_exec_allowed(process);
++    if(gfx_ui_cpu_exec_allowed(process))return true;
++    int metal=0,store=0;
++    PE_parse_boot_argn("santonigpu_metal",&metal,sizeof(metal));
++    PE_parse_boot_argn("santonigpu_store",&store,sizeof(store));
++    if(metal==1 && gfx_metal_app_task(process))return true;
++    return (metal==1 || store==1) && gfx_store_daemon_task(process);
+ }
+ 
+ /* dyld-1042.1 DyldProcessConfig::Security uses bit1 for path variables
+@@ -338,7 +395,7 @@
+ class SantoniGraphicsClient:public IOUserClient {
+     OSDeclareDefaultStructors(SantoniGraphicsClient);
+     task_t fTask;
+-    bool fClosed,fObserver,fRenderer;
++    bool fClosed,fObserver,fRenderer,fMultiClient;
+ public:
+     bool initWithTask(task_t,void *,UInt32) APPLE_KEXT_OVERRIDE;
+     void free() APPLE_KEXT_OVERRIDE;
+@@ -358,11 +415,14 @@
+     PE_parse_boot_argn("santonigpu_ui",&ui,sizeof(ui));
+     PE_parse_boot_argn("santonigpu_raster",&raster,sizeof(raster));
+     PE_parse_boot_argn("santonigpu_gles",&gles,sizeof(gles));
++    int metal=0;
+     PE_parse_boot_argn("santonigpu_renderer",&renderer,sizeof(renderer));
++    PE_parse_boot_argn("santonigpu_metal",&metal,sizeof(metal));
+     if (mode!=3 || render!=1 || ui || (raster!=0 && raster!=1) ||
+-        (gles!=0 && gles!=1) || (renderer!=0 && renderer!=1) ||
+-        (gles==1 && raster!=1) || (renderer==1 && gles!=1) || !IOService::start(provider)) return false;
+-    gfx.raster_enabled=raster==1;gfx.gles_enabled=gles==1;gfx.renderer_enabled=renderer==1;
++        (gles!=0 && gles!=1) || (renderer!=0 && renderer!=1) || (metal!=0 && metal!=1) ||
++        (gles==1 && raster!=1) || (renderer==1 && gles!=1) || (metal==1 && renderer!=1) ||
++        !IOService::start(provider)) return false;
++    gfx.raster_enabled=raster==1;gfx.gles_enabled=gles==1;gfx.renderer_enabled=renderer==1;gfx.metal_enabled=metal==1;
+     if (!gfx.lock) gfx.lock=IOLockAlloc();
+     if (!gfx.lock) return false;
+     setProperty(kIOUserClientClassKey,"SantoniGraphicsClient");registerService();
+@@ -371,17 +431,21 @@
+ }
+ bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type)
+ {
+-    fTask=nullptr;fClosed=true;fObserver=fRenderer=false;
+-    if (!owner || !gfx.lock || type>SGPU_GRAPHICS_CLIENT_OBSERVER)return false;
++    fTask=nullptr;fClosed=true;fObserver=fRenderer=fMultiClient=false;
++    if (!owner || !gfx.lock || type>SGPU_GRAPHICS_CLIENT_APP)return false;
+     bool observer=type==SGPU_GRAPHICS_CLIENT_OBSERVER,renderer=type==SGPU_GRAPHICS_CLIENT_RENDERER;
++    bool app_role=type==SGPU_GRAPHICS_CLIENT_APP;
++    bool app_allowed=gfx.metal_enabled && owner==current_task() && security==(void *)owner && gfx_metal_app_task(current_proc());
+     if(observer || renderer) {
+         if(!gfx.renderer_enabled || !gfx.gles_enabled || !gfx.raster_enabled ||
+             owner!=current_task() || security!=(void *)owner)return false;
+         if(renderer && !gfx_renderer_task(owner))return false;
+-    }else if(clientHasPrivilege(security,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)return false;
++    }else if(app_role) {
++        if(!app_allowed)return false;
++    }else if(clientHasPrivilege(security,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess && !app_allowed)return false;
+     if(!IOUserClient::initWithTask(owner,security,type))return false;
+     if(observer) {task_reference(owner);fTask=owner;fObserver=true;fClosed=false;return true;}
+-    IOLockLock(gfx.lock);bool ok=false;
++    IOLockLock(gfx.lock);bool ok=false;bool multi=false;
+     if (!gfx.claimed && santoni_gpu_graphics_worker_ready() && sgpu_graphics_hw_ready()) {
+         gfx.claimed=true;gfx.owner=owner;task_reference(owner);
+         uint32_t profile=sgpu_graphics_hw_vm_profile();
+@@ -402,8 +466,12 @@
+             ops.faulted=gfx_faulted;ops.idle=gfx_idle;ops.now_us=gfx_now;ops.wait_us=gfx_wait;
+             ok=sgpu_graphics_init(&gfx.core,(uint64_t)(uintptr_t)owner,&ops);
+         }
+-    }
+-    if (ok) {fTask=owner;fRenderer=renderer;fClosed=false;}
++        if (!ok) {task_deallocate(gfx.owner);gfx.owner=nullptr;gfx.claimed=false;}
++    } else if (gfx.claimed && gfx.metal_enabled && gfx.core.initialized && !gfx.core.closed && !gfx.core.quarantined) {
++        ok=sgpu_graphics_add_client(&gfx.core,(uint64_t)(uintptr_t)owner);
++        if (ok) {task_reference(owner);multi=true;}
++    }
++    if (ok) {fTask=owner;fRenderer=renderer;fMultiClient=multi;fClosed=false;}
+     IOLockUnlock(gfx.lock);return ok;
+ }
+ IOReturn SantoniGraphicsClient::clientClose()
+@@ -413,10 +481,12 @@
+     if (!fClosed) {
+         if(fObserver) {held=fTask;fTask=nullptr;}
+         else {
+-            bool clean=sgpu_graphics_close(&gfx.core,(uint64_t)(uintptr_t)fTask);
+-            if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
++            bool clean=sgpu_graphics_close_client(&gfx.core,(uint64_t)(uintptr_t)fTask);
++            held=fTask;
++            if (fTask==gfx.owner) gfx.owner=nullptr;
++            if (clean && !gfx.core.quarantined && gfx.core.client_count==0u && gfx.core.retained_pages==0) {
+                 memset(&gfx.core,0,sizeof(gfx.core));
+-                held=gfx.owner;gfx.owner=nullptr;gfx.claimed=false;
++                gfx.owner=nullptr;gfx.claimed=false;
+             }
+             fTask=nullptr;
+         }
+@@ -431,7 +501,7 @@
+ {
+     if (!options || !out || !gfx.lock) return kIOReturnNotPermitted;
+     IOLockLock(gfx.lock);
+-    if(fClosed || fObserver || current_task()!=fTask || fTask!=gfx.owner) {
++    if(fClosed || fObserver || current_task()!=fTask || (fTask!=gfx.owner && !(fMultiClient && gfx.metal_enabled))) {
+         IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;
+     }
+     (void)fRenderer;IOReturn result=kIOReturnBadArgument;
+@@ -469,7 +539,7 @@
+         a->scalarOutput[4]=gfx.claimed && (gfx.core.closed || gfx.core.quarantined);
+         IOLockUnlock(gfx.lock);return kIOReturnSuccess;
+     }
+-    task_t owner_task=fTask;bool authorized=fTask==gfx.owner;
++    task_t owner_task=fTask;bool authorized=(fTask==gfx.owner || (fMultiClient && gfx.metal_enabled));
+     (void)fRenderer;
+     if(!authorized) {IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;}
+     uint32_t in=(selector==SG_GFX_NEW || selector==SG_GFX_IMPORT_SURFACE || selector==SG_GFX_SURFACE_FENCE)?2:
+@@ -491,8 +561,9 @@
+         output[0]=SGPU_GRAPHICS_UAPI_VERSION;output[1]=SGPU_PAGE;output[2]=SGPU_CHIPID;output[3]=SGPU_GMEM_BYTES;
+         output[4]=gfx.core.va_base;output[5]=gfx.core.va_pages*SGPU_PAGE;output[6]=gfx.core.bo_bytes;
+         output[7]=SGPU_GRAPHICS_IB_BYTES;output[8]=gfx.core.retained_pages*SGPU_PAGE;
+-        output[9]=gfx.gles_enabled && gfx.raster_enabled && gfx.core.initialized &&
+-            !gfx.core.closed && !gfx.core.quarantined && gfx.policy.vm_profile==SGPU_GRAPHICS_VM_WIDE;
++        output[9]=(gfx.gles_enabled && gfx.raster_enabled && gfx.core.initialized &&
++            !gfx.core.closed && !gfx.core.quarantined && gfx.policy.vm_profile==SGPU_GRAPHICS_VM_WIDE)
++            ? (SGPU_GRAPHICS_CAP_GLES | (gfx.metal_enabled ? SGPU_GRAPHICS_CAP_MULTICLIENT : 0ull)) : 0ull;
+         /* This is audited-code availability for the explicit opt-in, never a
+          * shader/pixel/hardware pass. The userspace renderer must self-test. */
+         result=kIOReturnSuccess;break;
+@@ -585,7 +656,7 @@
+         bool already=false;
+         for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[i];
+-            if (!b->live || !b->imported) continue;
++            if (!b->live || !b->imported || b->owner_tag!=owner) continue;
+             gfx_lease *l=gfx_lease_for(&b->memory);
+             if (l && l->ext_id==sid) {
+                 already=true;
+@@ -629,7 +700,7 @@
+             }
+         }
+         IOLockLock(gfx.lock);
+-        if (fClosed || fTask!=owner_task || fTask!=gfx.owner || !gfx.claimed ||
++        if (fClosed || fTask!=owner_task || (fTask!=gfx.owner && !(fMultiClient && gfx.metal_enabled)) || !gfx.claimed ||
+             gfx.core.closed || gfx.core.quarantined) {
+             if (ext_pa) IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
+             if (s) s->release();
+@@ -643,7 +714,7 @@
+         bool raced=false;
+         for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
+             sgpu_graphics_bo *b=&gfx.core.bo[i];
+-            if (!b->live || !b->imported) continue;
++            if (!b->live || !b->imported || b->owner_tag!=owner) continue;
+             gfx_lease *l=gfx_lease_for(&b->memory);
+             if (l && l->ext_id==sid) {
+                 raced=true;
+@@ -703,13 +774,14 @@
+         return kIOReturnSuccess;
+     }
+     case SG_GFX_CLOSE: {
+-        bool clean=sgpu_graphics_close(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
+-        if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
++        bool clean=sgpu_graphics_close_client(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
++        task_t released=fTask;fTask=nullptr;
++        if (released==gfx.owner) gfx.owner=nullptr;
++        if (clean && !gfx.core.quarantined && gfx.core.client_count==0u && gfx.core.retained_pages==0) {
+             memset(&gfx.core,0,sizeof(gfx.core));
+-            task_t released=gfx.owner;gfx.owner=nullptr;gfx.claimed=false;fTask=nullptr;
+-            IOLockUnlock(gfx.lock);task_deallocate(released);return result;
+-        }
+-        break;
++            gfx.owner=nullptr;gfx.claimed=false;
++        }
++        IOLockUnlock(gfx.lock);if(released)task_deallocate(released);return result;
+     }
+     }
+     if(result==kIOReturnSuccess && out)memcpy(a->scalarOutput,output,out*sizeof(output[0]));

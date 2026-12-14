@@ -1,0 +1,360 @@
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -3255,8 +3255,17 @@
+     if(remain<n+2) {ring[pos]=sgpu_packet7(0x10,remain-1);for(unsigned i=pos+1;i<SGPU_PAGE/4;i++)ring[i]=0;pos=0;}
+     for(unsigned i=0;i<n;i++)ring[pos+i]=out[i];
+     sgpu_graphics_hw.pending=sequence;sgpu_graphics_hw.wptr=pos+n;
+-    p->ops->clean(p->ops->ctx,ring,SGPU_PAGE);
+-    (void)previous;
++    if (pos == previous) {
++        uintptr_t rstart = ((uintptr_t)&ring[previous]) & ~(uintptr_t)63u;
++        uintptr_t rend = (((uintptr_t)&ring[previous + n]) + 63u) & ~(uintptr_t)63u;
++        p->ops->clean(p->ops->ctx, (const void *)rstart, (uint32_t)(rend - rstart));
++    } else {
++        uintptr_t tstart = ((uintptr_t)&ring[previous]) & ~(uintptr_t)63u;
++        uintptr_t tend = (uintptr_t)ring + SGPU_PAGE;
++        p->ops->clean(p->ops->ctx, (const void *)tstart, (uint32_t)(tend - tstart));
++        uintptr_t hrend = (((uintptr_t)&ring[n]) + 63u) & ~(uintptr_t)63u;
++        p->ops->clean(p->ops->ctx, ring, (uint32_t)(hrend - (uintptr_t)ring));
++    }
+     if (sgpu_graphics_hw.tlb_dirty) {
+         if (!checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
+             !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
+diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
+--- a/bsd/dev/ugg_audio.c
++++ b/bsd/dev/ugg_audio.c
+@@ -2324,7 +2324,7 @@
+ {
+ 	if (aud_started) return;
+ 	aud_started = true;
+-	int mode = 0;
++	int mode = 1;
+ 	(void)PE_parse_boot_argn("uggaudio", &mode, sizeof(mode));
+ 	if (mode <= 0) return;
+ 	aud_mode = mode;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5571,7 +5571,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ /* Ported from ios-sweet_k6a (0200): when the Adreno 505 GLES renderer is
+  * opted in, inject the UI loader into backboardd (EAGL/Mesa GLES bridge)
+- * and SpringBoard (CoreImage CPU software renderer). */
++ * and UI/icon processes (CoreImage CPU software renderer). */
+ static bool
+ ugg_exec_wants_gpu_loader(struct image_params *imgp)
+ {
+@@ -5594,7 +5594,9 @@
+ 	}
+ 	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 	return strcmp(exe, "/usr/libexec/backboardd") == 0 ||
+-	    strcmp(exe, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
++	    strcmp(exe, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0 ||
++	    strcmp(exe, "/System/Library/CoreServices/iconservicesagent") == 0 ||
++	    strncmp(exe, "/Applications/", 14) == 0;
+ }
+ #endif
+ 
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -101,10 +101,36 @@
+     return allowed;
+ }
+ 
++static bool __attribute__((noinline)) gfx_ui_cpu_exec_allowed(proc_t process)
++{
++    if(!process || proc_pid(process)<=0)return false;
++    vnode_t executable=proc_getexecutablevnode(process);
++    if(!executable)return false;
++    bool allowed=false;
++    if(vnode_vtype(executable)==VREG) {
++        mount_t mp=vnode_mount(executable);
++        if(mp && (vfs_flags(mp)&MNT_ROOTFS)) {
++            char path[MAXPATHLEN];
++            int length=(int)sizeof(path);
++            if(vn_getpath(executable,path,&length)==0) {
++                if(strcmp(path,"/System/Library/CoreServices/iconservicesagent")==0) {
++                    allowed=true;
++                } else if(proc_getuid(process)==501 &&
++                    (strcmp(path,"/System/Library/CoreServices/SpringBoard.app/SpringBoard")==0 ||
++                     strncmp(path,"/Applications/",14)==0)) {
++                    allowed=true;
++                }
++            }
++        }
++    }
++    vnode_put(executable);
++    return allowed;
++}
++
+ static bool __attribute__((noinline)) gfx_dyld_allowed_task(proc_t process)
+ {
+     if(gfx_renderer_task(current_task()))return true;
+-    return gfx_exec_matches(process,"/System/Library/CoreServices/SpringBoard.app/SpringBoard");
++    return gfx_ui_cpu_exec_allowed(process);
+ }
+ 
+ /* dyld-1042.1 DyldProcessConfig::Security uses bit1 for path variables
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -78,6 +78,29 @@
+ 		}
+ 		IOLog("UGG CPU CLK: %s cmd=%#x cfg=%#x src=%u hid=%u pll(mode=%#x L=%u M=%u N=%u st=%#x) est=%uMHz\n",
+ 		    clocks[i].name, cmd, cfg, src, hid, mode, pll_l, pll_m, pll_n, st, mhz);
++		if (i == 2u) {
++			int cci_boost = 1;
++			(void)PE_parse_boot_argn("ugg_cci_boost", &cci_boost, sizeof(cci_boost));
++			if (cci_boost == 1 && src == 4u && hid > 2u) {
++				uint32_t new_cfg = (cfg & ~0x71fu) | 0x402u; /* GPLL0 (800 MHz) / 1.5 = 533 MHz */
++				*(volatile uint32_t *)(apcs + 0x54) = new_cfg;
++				__builtin_arm_dsb(DSB_SY);
++				*(volatile uint32_t *)(apcs + 0x50) = 1u;
++				__builtin_arm_dsb(DSB_SY);
++				unsigned us = 0;
++				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us < 200u) {
++					delay(1);
++					us++;
++				}
++				uint32_t ncmd = *(volatile uint32_t *)(apcs + 0x50);
++				uint32_t ncfg = *(volatile uint32_t *)(apcs + 0x54);
++				uint32_t nsrc = (ncfg >> 8) & 7u;
++				uint32_t nhid = ncfg & 31u;
++				uint32_t nmhz = (nsrc == 4u) ? ((nhid >= 1u) ? (800000u * 2u / (nhid + 1u) / 1000u) : 800u) : 0u;
++				IOLog("UGG CPU CLK: cci boost cmd=%#x cfg=%#x src=%u hid=%u est=%uMHz (%uus)\n",
++				    ncmd, ncfg, nsrc, nhid, nmhz, us);
++			}
++		}
+ 	}
+ 	vm_offset_t efuse = ml_io_map(0x000a4000, 0x1000);
+ 	if (efuse) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -67,10 +67,8 @@
+ 	}
+ }
+ class AppleCLCD;
+-#if !defined(SANTONI)
+ static AppleCLCD *sweet_cons_fb;
+ static void sweet_cons_show(void);
+-#endif
+ class OSDictionary;
+ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+@@ -172,6 +170,8 @@
+ 	uint64_t      fScanPhys;      /* what VIG0 currently fetches */
+ 	uint32_t      fScanStride;
+ 	uint32_t      fBootSrc, fBootStride;
++	uint32_t      fBootFmt, fBootUnpack;
++	bool          fMdp5Rgb0;
+ 	bool          directPresent(const uint8_t *rec);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -522,6 +522,52 @@
+ 				    src0 == (uint32_t)fPhys ? " [ACTIVE_SPLASH]" : "");
+ 			}
+ 		}
++		int mdp_flip = 1;
++		(void)PE_parse_boot_argn("ugg_mdp_flip", &mdp_flip, sizeof(mdp_flip));
++		if (mdp_flip == 1 && fBpp == 3 && !fScalePanel && fWidth == 720 && fHeight == 1280) {
++			volatile uint32_t *ctl0 = (volatile uint32_t *)ml_io_map(0x01a02000, 0x1000);
++			volatile uint32_t *rgb0 = (volatile uint32_t *)ml_io_map(0x01a15000, 0x1000);
++			volatile uint32_t *smmu = (volatile uint32_t *)ml_io_map(0x01e35000, 0x1000);
++			if (ctl0 != NULL && rgb0 != NULL && smmu != NULL &&
++			    rgb0[0x14 / 4] == (uint32_t)fPhys &&
++			    rgb0[0x00 / 4] == ((fHeight << 16) | fWidth) &&
++			    rgb0[0x0c / 4] == ((fHeight << 16) | fWidth) &&
++			    (smmu[0x00 / 4] & 1u) == 0u &&
++			    (fRowBytes & 0x3fu) == 0u) {
++				vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++				for (int i = 0; i < 2; i++) {
++					fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++					    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
++					fFlipPhys[i] = fFlip[i] ? fFlip[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++					if (fFlip[i] == NULL || fFlipPhys[i] == 0 ||
++					    fFlipPhys[i] + fsz >= (1ull << 32) || (fFlipPhys[i] & 0x3full) != 0) {
++						OSSafeReleaseNULL(fFlip[0]);
++						OSSafeReleaseNULL(fFlip[1]);
++						break;
++					}
++				}
++				if (fFlip[0] != NULL && fFlip[1] != NULL) {
++					fFadeOrig = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
++					fVig0 = rgb0;
++					fCtl0 = ctl0;
++					fBootSrc = rgb0[0x14 / 4];
++					fBootStride = rgb0[0x24 / 4];
++					fBootFmt = rgb0[0x30 / 4];
++					fBootUnpack = rgb0[0x34 / 4];
++					fScanPhys = fBootSrc;
++					fScanStride = fBootStride;
++					fMdp5Rgb0 = true;
++					sweet_cons_fb = this;
++					sweet_console_show_hook = sweet_cons_show;
++					sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x)\n",
++					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt);
++				}
++			} else {
++				IOLog("UGG MDP5: RGB0 flip skipped (smmu=%#x rgb0_addr=%#x)\n",
++				    smmu ? smmu[0] : ~0u, rgb0 ? rgb0[0x14 / 4] : 0u);
++			}
++		}
+ 	}
+ #endif
+ 	registerService();
+@@ -652,11 +698,11 @@
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		if (fb->fBpp == 3 && fb->fFlip[0] == NULL) {
+-			/* santoni/ugg: present() copied pixels synchronously to
+-			 * 24-bpp panel DRAM + dsb sy. Release IOSurface holds
+-			 * immediately so backboardd's 2-surface swapchain does
+-			 * not stall 2 VSyncs (33 ms) waiting on IOSurfaceIsInUse. */
++		if (fb->fBpp == 3 && (fb->fFlip[0] == NULL || fb->fLastVA == NULL)) {
++			/* santoni/ugg: present() already copied pixels (to 24-bpp
++			 * panel DRAM or the MDP5 back-flip buffer) before returning.
++			 * Release IOSurface holds immediately unless MDP is directly
++			 * scanning out of the client IOSurface (fLastVA != NULL). */
+ 			sweet_hold_set(taken, false);
+ 		} else {
+ 			IOLockLock(fb->fLock);
+@@ -735,6 +781,26 @@
+ 	if (fVig0 == NULL || fCtl0 == NULL) {
+ 		return;
+ 	}
++#if defined(SANTONI)
++	if (fMdp5Rgb0) {
++		if (pa == fBootSrc) {
++			fVig0[0x30 / 4] = fBootFmt;
++			fVig0[0x34 / 4] = fBootUnpack;
++		} else {
++			/* 32-bpp BGRX8888 (XRGB8888 little-endian [B,G,R,X]) on RGB0. */
++			fVig0[0x30 / 4] = 0x000236ffu;
++			fVig0[0x34 / 4] = 0x03020001u;
++		}
++		fVig0[0x14 / 4] = (uint32_t)pa;
++		fVig0[0x24 / 4] = stride;
++		__asm__ volatile("dsb sy" ::: "memory");
++		fCtl0[0x18 / 4] = 0x00020008u;  /* flush RGB0 (bit 3) + CTL (bit 17) */
++		__asm__ volatile("dsb sy" ::: "memory");
++		fScanPhys = pa;
++		fScanStride = stride;
++		return;
++	}
++#endif
+ 	fVig0[0x14 / 4] = (uint32_t)pa;
+ 	fVig0[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -1124,16 +1190,23 @@
+ }
+ 
+ /* panic: show the console frame (MMIO only, no locks) */
+-#if !defined(SANTONI)
+ static void
+ sweet_cons_show(void)
+ {
+ 	AppleCLCD *fb = sweet_cons_fb;
+-	if (fb != NULL && fb->fVig0 != NULL && fb->fScanPhys != fb->fConsPhys) {
++	if (fb == NULL || fb->fVig0 == NULL) {
++		return;
++	}
++#if defined(SANTONI)
++	if (fb->fMdp5Rgb0 && fb->fScanPhys != fb->fBootSrc) {
++		fb->scanFrom(fb->fBootSrc, fb->fBootStride);
++	}
++#else
++	if (fb->fScanPhys != fb->fConsPhys) {
+ 		fb->scanFrom(fb->fConsPhys, fb->fRowBytes);
+ 	}
+-}
+ #endif
++}
+ 
+ void
+ AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
+@@ -1370,9 +1443,16 @@
+ 		console_only = 0;
+ 		PE_parse_boot_argn("sweetfb_console", &console_only, sizeof(console_only));
+ 	}
+-	if (console_only > 0 && fConsShown) {
+-		(void)mask;
+-		return;
++	if (console_only > 0) {
++#if defined(SANTONI)
++		if (fMdp5Rgb0 && fScanPhys != fBootSrc) {
++			scanFrom(fBootSrc, fBootStride);
++		}
++#endif
++		if (fConsShown || fMdp5Rgb0) {
++			(void)mask;
++			return;
++		}
+ 	}
+ 	fConsShown = false;
+ #if defined(SANTONI)
+@@ -1472,6 +1552,7 @@
+ 			}
+ 		}
+ 	}
++	uint64_t ft0 = mach_absolute_time();
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1491,7 +1572,7 @@
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		if (s == NULL || s == fSurface) {
++		if (s == NULL || (s == fSurface && dst == (uint8_t *)fPixels)) {
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+@@ -1542,16 +1623,39 @@
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(dst + (uint64_t)(dy + y) * dstStride + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++			if (sx == 0 && dx == 0 && (uint32_t)w == dstW && s->bytesPerRow == dstStride) {
++				memcpy((void *)(dst + (uint64_t)dy * dstStride),
++				    (const void *)(src + s->offset + (uint64_t)sy * dstStride),
++				    (size_t)h * dstStride);
++			} else {
++				for (int32_t y = 0; y < h; y++) {
++					memcpy((void *)(dst + (uint64_t)(dy + y) * dstStride + (uint64_t)dx * 4),
++					    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++					    (size_t)w * 4);
++				}
+ 			}
+ 		}
+ 		s->release();
+ 	}
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
++#if defined(SANTONI)
++		if (fMdp5Rgb0) {
++			static uint64_t prof_flip_ns;
++			static uint32_t prof_flip_n, prof_flip_tot;
++			uint64_t dt_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - ft0, &dt_ns);
++			prof_flip_ns += dt_ns;
++			prof_flip_n++;
++			prof_flip_tot++;
++			if (prof_flip_n >= 300u) {
++				IOLog("SWEET FB PROF: swaps=%u flip=%lluus\n",
++				    prof_flip_tot, (unsigned long long)(prof_flip_ns / (prof_flip_n * 1000ull)));
++				prof_flip_ns = 0;
++				prof_flip_n = 0;
++			}
++		}
++#endif
+ 	} else {
+ 		/* santoni: no MDP to scan the composed frame, push it to the panel. */
+ 		blitScaledPanel();

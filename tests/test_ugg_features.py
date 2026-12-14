@@ -12,17 +12,17 @@ SANTONI_ROOT = UGG_ROOT.parent / "ios-santoni"
 
 
 class TestUggFeaturePatches(unittest.TestCase):
-    def _reconstruct(self, td: str, targets: tuple[str, ...]) -> None:
+    def _reconstruct(self, td: str, targets: tuple[str, ...], through: int | None = None) -> None:
         if not (SANTONI_ROOT / "tests/reconstruct_santoni_touch.py").is_file():
             self.skipTest("ios-santoni reconstruct helper not adjacent")
         sys.path.insert(0, str(SANTONI_ROOT))
         from tests.reconstruct_santoni_touch import reconstruct
-        reconstruct(td, targets=targets)
+        reconstruct(td, targets=targets, through=through)
 
     def test_0235_gpu_dma_ceiling_applies_cleanly(self):
         p = UGG_ROOT / "patches/0235-ugg-ram-gpu-dma-ceiling.patch"
         with tempfile.TemporaryDirectory() as td:
-            self._reconstruct(td, ("bsd/dev/santoni_gpu_core.h", "bsd/dev/santoni_gpu.c"))
+            self._reconstruct(td, ("bsd/dev/santoni_gpu_core.h", "bsd/dev/santoni_gpu.c"), through=235)
             hdr_path = Path(td) / "bsd/dev/santoni_gpu_core.h"
             if "#define SGPU_DMA_END 0x100000000ull" in hdr_path.read_text():
                 res = subprocess.run(["git", "apply", "--reverse", "--check", str(p)], cwd=td, capture_output=True, text=True)
@@ -33,6 +33,19 @@ class TestUggFeaturePatches(unittest.TestCase):
                 subprocess.run(["git", "apply", str(p)], cwd=td, check=True)
             hdr = hdr_path.read_text()
             self.assertIn("#define SGPU_DMA_END 0x100000000ull", hdr)
+
+    def test_0253_0254_0255_patches_synced_and_reverse_clean(self):
+        for name in (
+            "0253-ugg-m1-zero-hitch-aks-log-cleanup.patch",
+            "0254-ugg-m2-dual-bank-ram.patch",
+            "0255-ugg-m3-zerocopy-display-eagl.patch",
+        ):
+            p = UGG_ROOT / "patches" / name
+            self.assertTrue(p.is_file(), msg=f"missing {name}")
+            if SANTONI_ROOT.is_dir():
+                sp = SANTONI_ROOT / "xnu/patches" / name
+                if sp.is_file():
+                    self.assertEqual(p.read_bytes(), sp.read_bytes(), msg=f"out of sync: {name}")
 
     def test_0236_emmc_50mhz_applies_cleanly(self):
         p = UGG_ROOT / "patches/0236-ugg-emmc-50mhz-hs.patch"

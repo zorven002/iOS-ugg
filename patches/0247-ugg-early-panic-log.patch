@@ -1,0 +1,194 @@
+Subject: [PATCH 0247] ugg/panic: capture sweet_early_panic text + backtrace to persistent eMMC log
+
+On SANTONI/UGG, sweet_early_panic() halts in `for (;;) wfe;` immediately after
+rendering the panic message on the early framebuffer, without appending it to
+santoni_log_ring or flushing dirty ring sectors to the SYSTEM log area.
+
+Mirror every sweet_early_panic() character and a stack-bounded LR backtrace into
+santoni_log_append() and invoke a lockless polled PIO santoni_log_flush_panic()
+before halting so post-boot panics are always preserved verbatim in sweetlog.
+
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -156,6 +156,61 @@
+ 	sweet_early_putc('\n');
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern void santoni_log_append(const char *c, int size);
++extern void santoni_log_flush_panic(void);
++
++static void
++sweet_early_panic_putc(char c)
++{
++	sweet_early_putc(c);
++	santoni_log_append(&c, 1);
++}
++
++static void
++sweet_early_panic_str(const char *s)
++{
++	while (*s) {
++		sweet_early_panic_putc(*s++);
++	}
++}
++
++static void
++sweet_early_panic_hex64(uint64_t v)
++{
++	static const char hex[] = "0123456789abcdef";
++	sweet_early_panic_str("0x");
++	for (int sh = 60; sh >= 0; sh -= 4) {
++		sweet_early_panic_putc(hex[(v >> sh) & 0xfu]);
++	}
++}
++
++static void
++sweet_early_panic_bt(void)
++{
++	uint64_t fp0 = (uint64_t)(uintptr_t)__builtin_frame_address(0);
++	uint64_t base = fp0 & ~0x3fffULL;
++	uint64_t fp = fp0;
++	sweet_early_panic_str("SWEET PANIC BT:");
++	for (unsigned i = 0; i < 12u; i++) {
++		if (fp < 0xffffff0000000000ULL || (fp & 7ULL) != 0ULL ||
++		    (fp & ~0x3fffULL) != base) {
++			break;
++		}
++		const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
++		uint64_t next_fp = frame[0];
++		uint64_t lr = frame[1];
++		sweet_early_panic_putc(' ');
++		sweet_early_panic_hex64(lr);
++		if (next_fp <= fp) {
++			break;
++		}
++		fp = next_fp;
++	}
++	sweet_early_panic_putc('\n');
++}
++#endif
++
+ void
+ sweet_early_panic(const char *fmt, va_list *args)
+ {
+@@ -169,6 +224,17 @@
+ 	}
+ #endif
+ 	early_panicking = 1;
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	sweet_early_panic_str("\nSWEET EARLY PANIC: ");
++	va_list copy;
++	va_copy(copy, *args);
++	_doprnt(fmt, &copy, sweet_early_panic_putc, 16);
++	va_end(copy);
++	sweet_early_panic_putc('\n');
++	sweet_early_panic_bt();
++	__asm__ volatile("dsb sy" ::: "memory");
++	santoni_log_flush_panic();
++#else
+ 	sweet_early_string("\nSWEET EARLY PANIC: ");
+ 	va_list copy;
+ 	va_copy(copy, *args);
+@@ -176,6 +242,7 @@
+ 	va_end(copy);
+ 	sweet_early_putc('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
++#endif
+ #if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI)
+ 	for (;;) {
+ 		__asm__ volatile("wfe");
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2881,6 +2881,7 @@
+ /* Called for all console output from any context: never blocks */
+ void santoni_log_append(const char *c, int size);
+ void santoni_log_flush_now(void);
++void santoni_log_flush_panic(void);
+ 
+ void
+ santoni_log_append(const char *c, int size)
+@@ -2964,6 +2965,81 @@
+ santoni_log_flush_now(void)
+ {
+ 	santoni_log_commit_once();
++}
++
++/*
++ * Lockless panic-context flush directly to the fenced SYSTEM log sectors
++ * using pure-polled sdhci_write_pio(). Safe when called from sweet_early_panic()
++ * with interrupts disabled or another CPU stalled.
++ */
++void
++santoni_log_flush_panic(void)
++{
++	static uint8_t panic_hdr[SDHCI_BLOCK];
++
++	if (!se.log_ok || !se.ready || se.regs == 0 ||
++	    !os_atomic_load(&santoni_log_enabled, relaxed)) {
++		return;
++	}
++	uint64_t total = os_atomic_load(&santoni_log_total, relaxed);
++	if (total == santoni_log_flushed) {
++		return;
++	}
++	bool got_lock = false;
++	for (unsigned i = 0; i < 50u; i++) {
++		if (lck_mtx_try_lock(&santoni_sdhci_lock)) {
++			got_lock = true;
++			break;
++		}
++		santoni_udelay(1000);
++	}
++	if (!got_lock) {
++		sdhci_recover();
++	}
++	uint64_t base = se.sys_first_block;
++	if (se.sys_nblocks < SANTONI_LOG_SYSTEM_BLOCKS || base == 0 ||
++	    base > UINT32_MAX) {
++		if (got_lock) {
++			lck_mtx_unlock(&santoni_sdhci_lock);
++		}
++		return;
++	}
++	uint64_t pos = total - santoni_log_flushed >= SANTONI_LOG_SIZE ?
++	    total - SANTONI_LOG_SIZE : santoni_log_flushed;
++	int error = 0;
++
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SANTONI_LOG_SIZE);
++		uint32_t blk = off / SDHCI_BLOCK;
++		uint64_t need = ((uint64_t)(off % SDHCI_BLOCK) +
++		    (total - pos) + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need,
++		    (uint64_t)(SANTONI_LOG_SIZE / SDHCI_BLOCK - blk)),
++		    (uint64_t)(BOUNCE_SIZE / SDHCI_BLOCK));
++
++		error = sdhci_write_pio((uint32_t)(base + 1 + blk),
++		    n, santoni_log_ring + (uint64_t)blk * SDHCI_BLOCK);
++		pos += (uint64_t)(blk + n) * SDHCI_BLOCK - off;
++	}
++	if (!error) {
++		struct santoni_log_header h = {
++			.magic = "SANTONILOG1",
++			.version = 1,
++			.size = SANTONI_LOG_SIZE,
++			.total = total,
++			.seq = ++santoni_log_seq,
++		};
++
++		bzero(panic_hdr, SDHCI_BLOCK);
++		memcpy(panic_hdr, &h, sizeof(h));
++		error = sdhci_write_pio((uint32_t)base, 1, panic_hdr);
++	}
++	if (!error) {
++		santoni_log_flushed = total;
++	}
++	if (got_lock) {
++		lck_mtx_unlock(&santoni_sdhci_lock);
++	}
+ }
+ 
+ static void

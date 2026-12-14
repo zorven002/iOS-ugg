@@ -1,0 +1,2591 @@
+From: Agent <agent@local>
+Subject: [PATCH 0250] ugg/audio: Hexagon ADSP PAS + APR/Q6DSP + PM8937 WCD built-in speaker driver
+
+Adds bsd/dev/ugg_audio.c (gated by boot-arg uggaudio=1, default 0) for
+Xiaomi Redmi Note 5A Prime (xiaomi,ugg / MSM8940 + PM8937) built-in speaker
+audio:
+  - Exports santoni_sdhci_read_raw_blocks() from bsd/dev/santoni_sdhci.c
+    for direct read-only GPT + FAT16/FAT32 firmware loading of IMAGE/ADSP.MDT
+    and ADSP.Bxx from the unmodified eMMC "modem" partition.
+  - Exports mutex-protected RPM-SMD + PAS SCM + CE1 helpers from
+    bsd/dev/ugg_wcnss.c so Wi-Fi (WCNSS) and Audio (ADSP) share rpm_requests
+    and TrustZone PAS calls cleanly without contention.
+  - Boots Hexagon ADSP (PAS ID 1, 0x8d200000 17 MiB), opens SMD edge 1
+    channel "apr_audio_svc", configures Q6CORE/Q6AFE clocks (9.6 MHz digital
+    codec MCLK + 1.536 MHz PRIMARY_MI2S_RX bit clock), LPASS spkr_iomux
+    (0x0c051004), digital WCD (0x0c0f0000), PM8937 SPMI SID 1 analog WCD
+    (0xf000..0xf1ff: charge pump + HPHL DAC/PA), and board TLMM GPIOs
+    (cdc_pdm0 GPIO 69..74, GPIO 16 HIGH, GPIO 25 LOW, Speaker Amp GPIO 1 HIGH).
+  - Runs live 48 kHz 16-bit stereo Q6ASM/Q6ADM/Q6AFE PCM stream with optional
+    boot-arg uggaudio_tone=1 startup chime and kernel PCM ring API for
+    CoreAudio / IOKit integration.
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,7 @@
+ bsd/dev/santoni_gpu_raster_batch.c		standard
+ bsd/dev/ugg_usb.c			standard
+ bsd/dev/ugg_wcnss.c			standard
++bsd/dev/ugg_audio.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -111,6 +111,7 @@
+ extern "C" void ugg_usb_start(void);
+ extern "C" void ugg_wcnss_start(void);
+ extern "C" void ugg_wifi_ioreg_init(void);
++extern "C" void ugg_audio_start(void);
+ #endif
+ 
+ kern_return_t
+@@ -122,6 +123,7 @@ IOKitBSDInit( void )
+ 	ugg_usb_start();
+ 	ugg_wifi_ioreg_init();
+ 	ugg_wcnss_start();
++	ugg_audio_start();
+ #endif
+ 
+ #if IOPOLLED_COREFILE
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2722,6 +2722,30 @@
+ santoni_log_sys_first_block(void)
+ {
+ 	return se.sys_first_block;
++}
++
++int santoni_sdhci_read_raw_blocks(uint64_t lba, uint32_t count, void *buf);
++
++int
++santoni_sdhci_read_raw_blocks(uint64_t lba, uint32_t count, void *buf)
++{
++	int error;
++
++	if (!se.ready || buf == NULL || count == 0 ||
++	    count > BOUNCE_SIZE / SDHCI_BLOCK || lba > UINT32_MAX) {
++		return EINVAL;
++	}
++	if (se.sec_count && lba + (uint64_t)count > se.sec_count) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&santoni_sdhci_lock);
++	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
++	error = santoni_sdhci_read_blocks(lba, count, bounce);
++	if (!error) {
++		memcpy(buf, bounce, count * SDHCI_BLOCK);
++	}
++	lck_mtx_unlock(&santoni_sdhci_lock);
++	return error;
+ }
+ 
+ static int
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+--- a/bsd/dev/ugg_wcnss.c
++++ b/bsd/dev/ugg_wcnss.c
+@@ -106,6 +106,20 @@
+ 	ugg_wifi_ioreg_cb = fn;
+ }
+ void ugg_wcnss_start(void);
++bool ugg_qcom_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv,
++    bool has_uv, uint32_t ma, const char *label);
++bool ugg_qcom_rpm_vote_vlvl(uint32_t rsc, uint32_t rsc_id, uint32_t vlvl,
++    const char *label);
++void ugg_qcom_pas_lock(void);
++void ugg_qcom_pas_unlock(void);
++int32_t ugg_qcom_scm_call(bool use64, uint32_t fn, uint32_t arginfo,
++    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *r1_out);
++bool ugg_qcom_scm_use64(void);
++void ugg_qcom_ce1_enable(void);
++
++static LCK_GRP_DECLARE(ugg_qcom_lck_grp, "ugg_qcom");
++static LCK_MTX_DECLARE(ugg_qcom_rpm_mtx, &ugg_qcom_lck_grp);
++static LCK_MTX_DECLARE(ugg_qcom_pas_mtx, &ugg_qcom_lck_grp);
+ static void ugg_wlan_ctrl_note_async(uint16_t mtype);
+ 
+ #define UGG_SCM_INFO_FAST       0x82000601u
+@@ -689,6 +703,9 @@
+ ugg_rpm_open(void)
+ {
+ 	if (ugg_rpm_ready) return true;
++	if (ugg_smem_va == 0) ugg_smem_va = ml_io_map(UGG_SMEM_PA, UGG_SMEM_SIZE);
++	if (ugg_msgram_va == 0) ugg_msgram_va = ml_io_map(UGG_RPM_MSGRAM_PA, UGG_RPM_MSGRAM_SIZE);
++	if (ugg_ipc_va == 0) ugg_ipc_va = ml_io_map(UGG_APCS_IPC_PA, 0x1000u);
+ 	if (ugg_smem_va == 0 || ugg_msgram_va == 0) return false;
+ 	static const struct { uint32_t alloc, info, fifo; } tbls[2] = {
+ 		{ 13u,  14u,  338u },
+@@ -909,13 +926,13 @@
+ 	 *      L7_vddxo   1.8V  10mA (0x2710 uA)
+ 	 *      L9_vddpa   3.3V 515mA (0x7dbb8 uA -> HPM required for 2.4GHz TX PA!)
+ 	 *      L19_vddrfa 1.3V 100mA (0x186a0 uA) */
+-	bool mx  = ugg_rpm_vote_vlvl(UGG_RPM_RSC_LDOA, 3u, 0x180u, "L3_vddmx");
+-	bool cx  = ugg_rpm_vote_vlvl(UGG_RPM_RSC_SMPA, 2u, 0x200u, "S2_vddcx");
+-	bool l5  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 5u,  1800000u, true,   10u, "L5_vdddig");
+-	bool l7  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 7u,  1800000u, true,   10u, "L7_vddxo");
+-	bool l9  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 9u,  3300000u, true,  515u, "L9_vddpa");
+-	bool l19 = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 19u, 1300000u, true,  100u, "L19_vddrfa");
+-	bool clk = ugg_rpm_vote(UGG_RPM_RSC_CLKA, 5u,  0u,       false,   0u, "clka5_rf_clk2");
++	bool mx  = ugg_qcom_rpm_vote_vlvl(UGG_RPM_RSC_LDOA, 3u, 0x180u, "L3_vddmx");
++	bool cx  = ugg_qcom_rpm_vote_vlvl(UGG_RPM_RSC_SMPA, 2u, 0x200u, "S2_vddcx");
++	bool l5  = ugg_qcom_rpm_vote(UGG_RPM_RSC_LDOA, 5u,  1800000u, true,   10u, "L5_vdddig");
++	bool l7  = ugg_qcom_rpm_vote(UGG_RPM_RSC_LDOA, 7u,  1800000u, true,   10u, "L7_vddxo");
++	bool l9  = ugg_qcom_rpm_vote(UGG_RPM_RSC_LDOA, 9u,  3300000u, true,  515u, "L9_vddpa");
++	bool l19 = ugg_qcom_rpm_vote(UGG_RPM_RSC_LDOA, 19u, 1300000u, true,  100u, "L19_vddrfa");
++	bool clk = ugg_qcom_rpm_vote(UGG_RPM_RSC_CLKA, 5u,  0u,       false,   0u, "clka5_rf_clk2");
+ 	printf("UGG WCNSS: Iris RF power summary MX=%u CX=%u L5=%u L7=%u L9=%u L19=%u rf_clk2=%u\n",
+ 	    mx ? 1u : 0u, cx ? 1u : 0u, l5 ? 1u : 0u, l7 ? 1u : 0u,
+ 	    l9 ? 1u : 0u, l19 ? 1u : 0u, clk ? 1u : 0u);
+@@ -5789,19 +5806,23 @@
+ 	}
+ 
+ 	/* Step 1: PAS_INIT_IMAGE(id=6, mdt_pa) */
++	ugg_qcom_pas_lock();
+ 	uint64_t r1 = 0;
+ 	int32_t rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_INIT_IMAGE,
+ 	    UGG_SCM_ARGS2(0, 2), UGG_PAS_ID_WCNSS, mdt_pa, 0, &r1);
+ 	printf("UGG WCNSS: PAS_INIT_IMAGE(id=6, pa=0x%llx) rc=%d r1=0x%llx\n",
+ 	    (unsigned long long)mdt_pa, rc, (unsigned long long)r1);
++	ugg_qcom_pas_unlock();
+ 	if (rc != 0 || ugg_wcnss_mode < 4) {
+ 		printf("UGG WCNSS: stopping after PAS_INIT_IMAGE (mode=%d rc=%d)\n", ugg_wcnss_mode, rc);
+ 		return;
+ 	}
+ 
+ 	/* Step 2: PAS_MEM_SETUP(id=6, 0x8e300000, 0x700000) */
++	ugg_qcom_pas_lock();
+ 	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_MEM_SETUP,
+ 	    UGG_SCM_ARGS3(0, 0, 0), UGG_PAS_ID_WCNSS, UGG_WCNSS_FW_PA, UGG_WCNSS_FW_SIZE, &r1);
++	ugg_qcom_pas_unlock();
+ 	printf("UGG WCNSS: PAS_MEM_SETUP(id=6, 0x%x, 0x%x) rc=%d r1=0x%llx\n",
+ 	    UGG_WCNSS_FW_PA, UGG_WCNSS_FW_SIZE, rc, (unsigned long long)r1);
+ 	if (rc != 0) {
+@@ -5923,8 +5944,10 @@
+ 	ugg_wcnss_sleep_ms(1000);
+ 
+ 	/* Step 4: PAS_AUTH_AND_RESET(id=6) */
++	ugg_qcom_pas_lock();
+ 	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_AUTH_RESET,
+ 	    UGG_SCM_ARGS1(0), UGG_PAS_ID_WCNSS, 0, 0, &r1);
++	ugg_qcom_pas_unlock();
+ 	printf("UGG WCNSS: PAS_AUTH_AND_RESET(id=6) rc=%d r1=0x%llx\n",
+ 	    rc, (unsigned long long)r1);
+ 	if (rc != 0) {
+@@ -6001,4 +6024,67 @@
+ 	}
+ }
+ 
++bool
++ugg_qcom_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv,
++    bool has_uv, uint32_t ma, const char *label)
++{
++	lck_mtx_lock(&ugg_qcom_rpm_mtx);
++	bool ok = ugg_rpm_vote(rsc, rsc_id, uv, has_uv, ma, label);
++	lck_mtx_unlock(&ugg_qcom_rpm_mtx);
++	return ok;
++}
++
++bool
++ugg_qcom_rpm_vote_vlvl(uint32_t rsc, uint32_t rsc_id, uint32_t vlvl,
++    const char *label)
++{
++	lck_mtx_lock(&ugg_qcom_rpm_mtx);
++	bool ok = ugg_rpm_vote_vlvl(rsc, rsc_id, vlvl, label);
++	lck_mtx_unlock(&ugg_qcom_rpm_mtx);
++	return ok;
++}
++
++void
++ugg_qcom_pas_lock(void)
++{
++	lck_mtx_lock(&ugg_qcom_pas_mtx);
++}
++
++void
++ugg_qcom_pas_unlock(void)
++{
++	lck_mtx_unlock(&ugg_qcom_pas_mtx);
++}
++
++int32_t
++ugg_qcom_scm_call(bool use64, uint32_t fn, uint32_t arginfo,
++    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *r1_out)
++{
++	return ugg_scm_call_retry(use64, fn, arginfo, a0, a1, a2, r1_out);
++}
++
++bool
++ugg_qcom_scm_use64(void)
++{
++	uint64_t f[8];
++	bzero(f, sizeof(f));
++	f[0] = UGG_SCM_INFO_FAST | UGG_SCM_SMC64;
++	f[1] = 1;
++	f[2] = UGG_SCM_INFO_FAST;
++	ugg_smc_call(f);
++	return ((int32_t)(uint32_t)f[0] == 0 && f[1] != 0);
++}
++
++void
++ugg_qcom_ce1_enable(void)
++{
++	vm_offset_t gcc_vt = ml_io_map(UGG_GCC_VOTE_PA, 0x1000u);
++	if (gcc_vt != 0) {
++		uint32_t vote = *(volatile uint32_t *)(gcc_vt + 0x004u);
++		*(volatile uint32_t *)(gcc_vt + 0x004u) = vote | 0x7u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		ugg_wcnss_sleep_ms(5);
++	}
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/ugg_audio.c
+@@ -0,0 +1,2342 @@
++/*
++ * Xiaomi Redmi Note 5A Prime (ugg / MSM8940 + PM8937) Built-In Speaker &
++ * Headphone Audio Driver (Hexagon ADSP PAS + APR/Q6DSP + WCD Digital/Analog).
++ *
++ * Hardware path (verified against ugg-pristine.dtb & msm8940-xiaomi-ugg.dts):
++ *   - ADSP remoteproc@0c200000: PAS ID 1, adsp_mem @ 0x8d200000 (17 MiB)
++ *   - Firmware: IMAGE/ADSP.MDT + ADSP.Bxx read from eMMC GPT "modem" partition
++ *     (FAT16/FAT32) with optional /usr/local/lib/adsp_fw/ override
++ *   - SMD edge 1 (remote-pid 2, APCS1 IPC bit 8 @ 0x0b011008): "apr_audio_svc"
++ *   - Q6ASM MultiMedia1 -> Q6ADM -> Q6AFE PRIMARY_MI2S_RX (0x1000, 48kHz/16b/2ch)
++ *   - LPASS spkr_iomux @ 0x0c051004 |= SPKR_CTL_PRI_WS_SLAVE_SEL_11 (0x30000)
++ *   - Digital WCD @ 0x0c0f0000 (msm8916-wcd-digital): 9.6 MHz MCLK, RX1 INT -> PDM
++ *   - Analog WCD @ PM8937 SPMI SID 1 0xf000..0xf1ff (msm8916-wcd-analog):
++ *     PM8937 L5 (1.8V) + S4 (2.05V), NCP charge pump, HPHL DAC + HPHL PA
++ *   - Board routing (xiaomi,ugg):
++ *       TLMM GPIO 69..72 (func=2, 8mA), GPIO 73..74 (func=1, 8mA): cdc_pdm0
++ *       TLMM GPIO 16 = HIGH (headphones-input-enable)
++ *       TLMM GPIO 25 = LOW  (headphones_switch OFF for speaker; HIGH for HP)
++ *       TLMM GPIO  1 = HIGH (external Speaker Amp wired to HPHL!)
++ *
++ * Boot-args:
++ *   uggaudio=0 (default): disabled (inert)
++ *   uggaudio=1: full ADSP + WCD + speaker bring-up & live PCM stream
++ *   uggaudio_tone=1: play pleasant 2s C5-E5-G5 startup chime to verify hardware
++ *   uggaudio_vol=<dB>: initial digital gain in dB (-84..+12, default -6 dB)
++ */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/vnode.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_map_address_t pmap_map_bd(vm_map_address_t, vm_map_offset_t,
++    vm_map_offset_t, vm_prot_t);
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern vnode_t rootvnode;
++extern void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++extern void santoni_log_flush_now(void);
++extern int santoni_sdhci_read_raw_blocks(uint64_t lba, uint32_t count, void *buf);
++
++/* Shared Qualcomm RPM-SMD / TZ PAS helpers exported by bsd/dev/ugg_wcnss.c */
++extern bool ugg_qcom_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv,
++    bool has_uv, uint32_t ma, const char *label);
++extern bool ugg_qcom_rpm_vote_vlvl(uint32_t rsc, uint32_t rsc_id, uint32_t vlvl,
++    const char *label);
++extern void ugg_qcom_pas_lock(void);
++extern void ugg_qcom_pas_unlock(void);
++extern int32_t ugg_qcom_scm_call(bool use64, uint32_t fn, uint32_t arginfo,
++    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *r1_out);
++extern bool ugg_qcom_scm_use64(void);
++extern void ugg_qcom_ce1_enable(void);
++
++/* Public API for Milestone 2 CoreAudio / IOKit audio bridge */
++void ugg_audio_start(void);
++bool ugg_audio_is_ready(void);
++uint32_t ugg_audio_write_pcm(const int16_t *stereo_frames, uint32_t nframes);
++void ugg_audio_set_volume(int8_t db);
++uint64_t ugg_audio_get_hw_frames(void);
++
++/* ---- Hardware addresses & constants ---- */
++#define AUD_TLMM_PA                 0x01000000u
++#define AUD_SPMI_CORE_PA            0x0200f000u
++#define AUD_SPMI_CHNLS_PA           0x02400000u
++#define AUD_SPMI_OBSRVR_PA          0x02c00000u
++#define AUD_SPMI_APID_MAX           256u
++#define AUD_APCS_IPC_PA             0x0b011000u
++#define AUD_IOMUX_PA                0x0c051000u
++#define AUD_WCD_DIG_PA              0x0c0f0000u
++#define AUD_SMEM_PA                 0x86300000u
++#define AUD_SMEM_SIZE               0x00100000u
++#define AUD_ADSP_FW_PA              0x8d200000u
++#define AUD_ADSP_FW_SIZE            0x01100000u /* 17 MiB */
++#define AUD_ADSP_MDT_BUF_SIZE       0x00010000u /* 64 KiB */
++#define AUD_FW_CHUNK_SIZE           0x00010000u /* 64 KiB */
++
++#define AUD_SCM_PAS_INIT_IMAGE      0x02000201u
++#define AUD_SCM_PAS_MEM_SETUP       0x02000202u
++#define AUD_SCM_PAS_AUTH_RESET      0x02000205u
++#define AUD_SCM_PAS_SUPPORTED       0x02000207u
++#define AUD_SCM_ARGS1(t0)           (1u | ((uint32_t)(t0) << 4))
++#define AUD_SCM_ARGS2(t0, t1)       (2u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6))
++#define AUD_SCM_ARGS3(t0, t1, t2)   (3u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6) | ((uint32_t)(t2) << 8))
++#define AUD_PAS_ID_ADSP             1u
++
++#define AUD_RPM_RSC_LDOA            0x616f646cu /* "ldoa" */
++#define AUD_RPM_RSC_SMPA            0x61706d73u /* "smpa" */
++#define AUD_RPM_RSC_CLKA            0x616b6c63u /* "clka" */
++
++#define AUD_SMEM_HOST_APPS          0u
++#define AUD_SMEM_HOST_ADSP          2u          /* DTB qcom,remote-pid = 2 */
++#define AUD_SMEM_HOST_GLOBAL        0xfffeu
++#define AUD_SMEM_TOC_OFF            0xd0u
++#define AUD_SMEM_PTABLE_OFF         (AUD_SMEM_SIZE - 0x1000u)
++#define AUD_SMEM_PTABLE_MAGIC       0x434f5424u /* "$TOC" */
++#define AUD_SMEM_PART_MAGIC         0x54525024u /* "$PRT" */
++#define AUD_SMEM_PRIV_CANARY        0xa5a5u
++#define AUD_SMD_EDGE_ADSP           1u          /* DTB qcom,smd-edge = 1 */
++#define AUD_SMD_FLAG_PACKET         (1u << 9)
++#define AUD_ADSP_IPC_BIT            8u          /* DTB qcom,ipc = <&apcs1 8> */
++
++/* ---- APR / Q6DSP opcodes & constants (Linux sound/soc/qcom/qdsp6/) ---- */
++#define APR_DOMAIN_ADSP             0x4u
++#define APR_DOMAIN_APPS             0x5u
++#define APR_SVC_ADSP_CORE           0x3u
++#define APR_SVC_AFE                 0x4u
++#define APR_SVC_ASM                 0x7u
++#define APR_SVC_ADM                 0x8u
++#define APR_SEQ_CMD_HDR_FIELD       0x0250u     /* msg=2(SEQ), hdrlen=5(20B), ver=0 */
++#define APR_BASIC_RSP_RESULT        0x000110E8u
++#define APR_RSP_ACCEPTED            0x000100BEu
++
++/* Q6CORE */
++#define AVCS_GET_VERSIONS           0x00012905u
++#define AVCS_GET_VERSIONS_RSP       0x00012906u
++#define AVCS_CMD_ADSP_EVENT_GET_STATE    0x0001290Cu
++#define AVCS_CMDRSP_ADSP_EVENT_GET_STATE 0x0001290Du
++#define AVCS_CMD_GET_FWK_VERSION    0x001292cu
++#define AVCS_CMDRSP_GET_FWK_VERSION 0x001292du
++#define AVCS_Q6_ID_2_6              0x00040000u
++
++/* Q6AFE */
++#define AFE_PORT_ID_PRIMARY_MI2S_RX 0x1000u
++#define AFE_PORT_CMD_DEVICE_START   0x000100E5u
++#define AFE_PORT_CMD_DEVICE_STOP    0x000100E6u
++#define AFE_PORT_CMD_SET_PARAM_V2   0x000100EFu
++#define AFE_SVC_CMD_SET_PARAM       0x000100F3u
++#define AFE_MODULE_AUDIO_DEV_IFACE  0x0001020Cu
++#define AFE_PARAM_ID_I2S_CONFIG     0x0001020Du
++#define AFE_PARAM_ID_LPAIF_CLK_CFG  0x00010238u
++#define AFE_PARAM_ID_DIG_CDC_CLK    0x00010239u
++#define AFE_MODULE_CLOCK_SET        0x0001028Fu
++#define AFE_PARAM_ID_CLOCK_SET      0x00010290u
++#define Q6AFE_CLK_PRI_MI2S_IBIT     0x100u
++#define Q6AFE_CLK_INT_DIG_CDC_CORE  0x303u
++#define Q6AFE_CLK_ATTR_COUPLE_NO    0x1u
++
++/* Q6ADM */
++#define ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u
++#define ADM_CMD_DEVICE_OPEN_V5      0x00010326u
++#define ADM_CMDRSP_DEVICE_OPEN_V5   0x00010329u
++#define ADM_PATH_PLAYBACK           0x1u
++#define ADM_MATRIX_ID_AUDIO_RX      0x0u
++#define ADM_NULL_COPP_TOPOLOGY      0x00010312u
++
++/* Q6ASM */
++#define ASM_NULL_POPP_TOPOLOGY      0x00010C68u
++#define ASM_CMD_SHARED_MEM_MAP_REGIONS    0x00010D92u
++#define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010D93u
++#define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2  0x00010D98u
++#define ASM_DATA_EVENT_WRITE_DONE_V2      0x00010D99u
++#define ASM_MEDIA_FMT_MULTI_CH_PCM_V2     0x00010DA5u
++#define ASM_SESSION_CMD_RUN_V2            0x00010DAAu
++#define ASM_DATA_CMD_WRITE_V2             0x00010DABu
++#define ASM_STREAM_CMD_OPEN_WRITE_V3      0x00010DB3u
++#define ADSP_MEMORY_MAP_SHMEM8_4K_POOL    3u
++
++/* ---- PCM stream geometry (48 kHz, 16-bit signed LE, stereo) ---- */
++#define AUD_SAMPLE_RATE             48000u
++#define AUD_CHANNELS                2u
++#define AUD_BYTES_PER_FRAME         4u
++#define AUD_PERIOD_FRAMES           1024u       /* 21.33 ms per period */
++#define AUD_PERIOD_BYTES            (AUD_PERIOD_FRAMES * AUD_BYTES_PER_FRAME) /* 4096 B */
++#define AUD_NUM_PERIODS             4u          /* 85.33 ms total DSP queue */
++#define AUD_DMA_BUF_BYTES           (AUD_PERIOD_BYTES * AUD_NUM_PERIODS) /* 16384 B */
++#define AUD_RING_FRAMES             16384u      /* 341 ms software PCM ring (power of 2) */
++#define AUD_RING_MASK               (AUD_RING_FRAMES - 1u)
++
++/* ---- Packed wire structures ---- */
++struct aud_elf32_hdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type;
++	uint16_t e_machine;
++	uint32_t e_version;
++	uint32_t e_entry;
++	uint32_t e_phoff;
++	uint32_t e_shoff;
++	uint32_t e_flags;
++	uint16_t e_ehsize;
++	uint16_t e_phentsize;
++	uint16_t e_phnum;
++	uint16_t e_shentsize;
++	uint16_t e_shnum;
++	uint16_t e_shstrndx;
++} __attribute__((packed));
++
++struct aud_elf32_phdr {
++	uint32_t p_type;
++	uint32_t p_offset;
++	uint32_t p_vaddr;
++	uint32_t p_paddr;
++	uint32_t p_filesz;
++	uint32_t p_memsz;
++	uint32_t p_flags;
++	uint32_t p_align;
++} __attribute__((packed));
++
++struct aud_apr_hdr {
++	uint16_t hdr_field;
++	uint16_t pkt_size;
++	uint8_t  src_svc;
++	uint8_t  src_domain;
++	uint16_t src_port;
++	uint8_t  dest_svc;
++	uint8_t  dest_domain;
++	uint16_t dest_port;
++	uint32_t token;
++	uint32_t opcode;
++} __attribute__((packed));
++
++struct aud_apr_basic_rsp {
++	uint32_t opcode;
++	uint32_t status;
++} __attribute__((packed));
++
++struct aud_afe_svc_set_param {
++	uint32_t payload_size;
++	uint32_t lsw;
++	uint32_t msw;
++	uint32_t mem_map_handle;
++	uint32_t module_id;
++	uint32_t param_id;
++	uint16_t param_size;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_afe_port_set_param_v2 {
++	uint16_t port_id;
++	uint16_t payload_size;
++	uint32_t lsw;
++	uint32_t msw;
++	uint32_t mem_map_handle;
++	uint32_t module_id;
++	uint32_t param_id;
++	uint16_t param_size;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_afe_clk_set {
++	uint32_t minor;
++	uint32_t clk_id;
++	uint32_t freq_hz;
++	uint16_t attri;
++	uint16_t root;
++	uint32_t enable;
++} __attribute__((packed));
++
++struct aud_afe_dig_clk_cfg {
++	uint32_t minor;
++	uint32_t clk_val;
++	uint16_t clk_root;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_afe_clk_cfg {
++	uint32_t minor;
++	uint32_t clk_val1;
++	uint32_t clk_val2;
++	uint16_t clk_src;
++	uint16_t clk_root;
++	uint16_t clk_set_mode;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_afe_i2s_cfg {
++	uint32_t minor;
++	uint16_t bit_width;
++	uint16_t channel_mode;
++	uint16_t mono_stereo;
++	uint16_t ws_src;
++	uint32_t sample_rate;
++	uint16_t data_format;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_afe_dev_start {
++	uint16_t port_id;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_adm_open_v5 {
++	uint16_t flags;
++	uint16_t mode_of_op;
++	uint16_t ep1;
++	uint16_t ep2;
++	uint32_t topology_id;
++	uint16_t num_channels;
++	uint16_t bit_width;
++	uint32_t sample_rate;
++	uint8_t  ch_map[8];
++} __attribute__((packed));
++
++struct aud_adm_open_rsp_v5 {
++	uint32_t status;
++	uint16_t copp_id;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct aud_adm_matrix_map_v5 {
++	uint32_t matrix_id;
++	uint32_t num_sessions;
++	uint16_t session_id;
++	uint16_t num_copps;
++	uint16_t copp_id;
++	uint16_t pad;
++} __attribute__((packed));
++
++struct aud_asm_map_regions {
++	uint16_t mem_pool_id;
++	uint16_t num_regions;
++	uint32_t property_flag;
++	uint32_t shm_addr_lsw;
++	uint32_t shm_addr_msw;
++	uint32_t mem_size_bytes;
++} __attribute__((packed));
++
++struct aud_asm_open_write_v3 {
++	uint32_t mode_flags;
++	uint16_t sink_ep;
++	uint16_t bits_per_sample;
++	uint32_t postproc_topo;
++	uint32_t dec_fmt_id;
++} __attribute__((packed));
++
++struct aud_asm_pcm_fmt_v2 {
++	uint32_t fmt_blk_size;
++	uint16_t num_channels;
++	uint16_t bits_per_sample;
++	uint32_t sample_rate;
++	uint16_t is_signed;
++	uint16_t reserved;
++	uint8_t  ch_map[8];
++} __attribute__((packed));
++
++struct aud_asm_run_v2 {
++	uint32_t flags;
++	uint32_t time_lsw;
++	uint32_t time_msw;
++} __attribute__((packed));
++
++struct aud_asm_write_v2 {
++	uint32_t buf_addr_lsw;
++	uint32_t buf_addr_msw;
++	uint32_t mem_map_handle;
++	uint32_t buf_size;
++	uint32_t seq_id;
++	uint32_t ts_lsw;
++	uint32_t ts_msw;
++	uint32_t flags;
++} __attribute__((packed));
++
++struct aud_smd_chan {
++	vm_offset_t txinfo;
++	vm_offset_t rxinfo;
++	vm_offset_t txfifo;
++	vm_offset_t rxfifo;
++	uint32_t    half_fifo;
++	uint32_t    tail_off;
++	uint32_t    head_off;
++	bool        word_info;
++};
++
++struct aud_fat_fs {
++	uint64_t part_lba;
++	uint64_t part_nblocks;
++	uint32_t bps;
++	uint32_t spc;
++	uint32_t clus_bytes;
++	uint32_t fat_start_sec;
++	uint32_t root_start_sec;
++	uint32_t root_sec_cnt;
++	uint32_t data_start_sec;
++	uint32_t root_clus;
++	uint32_t img_dir_clus;
++	bool     is_fat32;
++	bool     valid;
++};
++
++/* ---- Driver state ---- */
++static bool aud_started;
++static int aud_mode;
++static int aud_tone_enable;
++static int aud_vol_db = 0;
++static int aud_sleep_chan;
++static volatile bool aud_ready;
++
++static vm_offset_t aud_smem_va;
++static vm_offset_t aud_ipc_va;
++static vm_offset_t aud_wcd_dig_va;
++static struct aud_smd_chan aud_apr_ch;
++static uint32_t aud_adsp_build_id;
++static bool aud_adsp_is_v26;
++static uint16_t aud_copp_id;
++static uint32_t aud_mem_map_handle;
++static vm_offset_t aud_dma_va;
++static uint64_t aud_dma_pa;
++
++/* Software PCM ring buffer (16384 stereo int16 frames = 64 KiB) */
++static int16_t aud_ring_buf[AUD_RING_FRAMES * 2u];
++static volatile uint32_t aud_ring_wr;
++static volatile uint32_t aud_ring_rd;
++static volatile bool aud_drain_req;
++static volatile uint64_t aud_hw_frames;
++static volatile uint32_t aud_write_done_cnt;
++
++/* /dev/uggaudio character device state */
++struct ugg_audio_info {
++	uint32_t sample_rate;
++	uint32_t channels;
++	uint32_t bits;
++	uint32_t ready;
++	uint64_t hw_frames;
++	int32_t  vol_db;
++};
++#define UGGAUD_IOC_SET_VOL  _IOW('U', 1, int32_t)
++#define UGGAUD_IOC_GET_INFO _IOR('U', 2, struct ugg_audio_info)
++#define UGGAUD_IOC_DRAIN    _IO('U', 3)
++
++static LCK_GRP_DECLARE(aud_cdev_lck_grp, "ugg_audio_cdev");
++static LCK_MTX_DECLARE(aud_write_mtx, &aud_cdev_lck_grp);
++static int aud_cdev_major = -1;
++static bool aud_cdev_open_logged;
++static bool aud_cdev_write_logged;
++
++/* ---- MMIO & sleep helpers ---- */
++static void
++aud_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&aud_sleep_chan, THREAD_UNINT, deadline);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static inline uint32_t
++a_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb ish" ::: "memory");
++	return v;
++}
++
++static inline void
++a_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dmb ish" ::: "memory");
++}
++
++static inline void
++a_upd32(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t val)
++{
++	uint32_t cur = a_rd32(base, off);
++	a_wr32(base, off, (cur & ~mask) | (val & mask));
++}
++
++static inline uint16_t
++le16(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static inline uint32_t
++le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t
++le64(const uint8_t *p)
++{
++	return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
++}
++
++static void
++aud_io_copy_in(vm_offset_t dst, const uint8_t *src, uint32_t len)
++{
++	uint32_t i = 0;
++	while (i + 4u <= len && ((dst + i) & 3u) == 0) {
++		uint32_t w;
++		memcpy(&w, src + i, 4);
++		*(volatile uint32_t *)(dst + i) = w;
++		i += 4u;
++	}
++	while (i < len) {
++		*(volatile uint8_t *)(dst + i) = src[i];
++		i++;
++	}
++}
++
++static void
++aud_io_zero(vm_offset_t dst, uint32_t len)
++{
++	uint32_t i = 0;
++	while (i < len && ((dst + i) & 3u) != 0) {
++		*(volatile uint8_t *)(dst + i) = 0;
++		i++;
++	}
++	while (i + 4u <= len) {
++		*(volatile uint32_t *)(dst + i) = 0;
++		i += 4u;
++	}
++	while (i < len) {
++		*(volatile uint8_t *)(dst + i) = 0;
++		i++;
++	}
++}
++
++/* ---- Read-only GPT + FAT16/FAT32 firmware reader from eMMC "modem" partition ---- */
++static uint8_t aud_fat_secbuf[4096];
++
++static bool
++aud_fat_read_part(const struct aud_fat_fs *fs, uint64_t byte_off, void *dst, uint32_t len)
++{
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t done = 0;
++
++	while (done < len) {
++		uint64_t cur = byte_off + done;
++		uint64_t lba_rel = cur / 512u;
++		uint32_t in_sec = (uint32_t)(cur % 512u);
++		uint32_t rem = len - done;
++
++		if (lba_rel >= fs->part_nblocks) {
++			return false;
++		}
++		if (in_sec == 0 && rem >= 512u) {
++			uint32_t blks = rem / 512u;
++			if (blks > 128u) blks = 128u;
++			if (lba_rel + blks > fs->part_nblocks) {
++				blks = (uint32_t)(fs->part_nblocks - lba_rel);
++			}
++			if (santoni_sdhci_read_raw_blocks(fs->part_lba + lba_rel,
++			    blks, out + done) != 0) {
++				return false;
++			}
++			done += blks * 512u;
++		} else {
++			uint32_t blks = (in_sec + rem + 511u) / 512u;
++			if (blks > 8u) blks = 8u;
++			if (lba_rel + blks > fs->part_nblocks) {
++				blks = (uint32_t)(fs->part_nblocks - lba_rel);
++			}
++			if (santoni_sdhci_read_raw_blocks(fs->part_lba + lba_rel,
++			    blks, aud_fat_secbuf) != 0) {
++				return false;
++			}
++			uint32_t avail = blks * 512u - in_sec;
++			uint32_t take = (rem < avail) ? rem : avail;
++			memcpy(out + done, aud_fat_secbuf + in_sec, take);
++			done += take;
++		}
++	}
++	return true;
++}
++
++static uint32_t
++aud_fat_next_clus(const struct aud_fat_fs *fs, uint32_t clus)
++{
++	uint8_t raw[4];
++	if (fs->is_fat32) {
++		uint64_t off = (uint64_t)fs->fat_start_sec * fs->bps + (uint64_t)clus * 4u;
++		if (!aud_fat_read_part(fs, off, raw, 4)) return 0x0ffffff8u;
++		return le32(raw) & 0x0fffffffu;
++	} else {
++		uint64_t off = (uint64_t)fs->fat_start_sec * fs->bps + (uint64_t)clus * 2u;
++		if (!aud_fat_read_part(fs, off, raw, 2)) return 0xfff8u;
++		return le16(raw);
++	}
++}
++
++static inline bool
++aud_fat_is_eof(const struct aud_fat_fs *fs, uint32_t clus)
++{
++	return fs->is_fat32 ? (clus >= 0x0ffffff8u || clus < 2u) : (clus >= 0xfff8u || clus < 2u);
++}
++
++static bool
++aud_fat_eq83(const uint8_t *e, const char name83[11])
++{
++	for (int k = 0; k < 11; k++) {
++		uint8_t a = e[k];
++		uint8_t b = (uint8_t)name83[k];
++		if (a >= 'a' && a <= 'z') a = (uint8_t)(a - 32);
++		if (b >= 'a' && b <= 'z') b = (uint8_t)(b - 32);
++		if (a != b) return false;
++	}
++	return true;
++}
++
++static bool
++aud_fat_find_in_buf(const uint8_t *buf, uint32_t len, const char name83[11],
++    uint32_t *out_clus, uint32_t *out_size, uint8_t *out_attr)
++{
++	for (uint32_t off = 0; off + 32u <= len; off += 32u) {
++		const uint8_t *e = buf + off;
++		if (e[0] == 0x00) return false;
++		if (e[0] == 0xe5 || (e[11] & 0x0fu) == 0x0fu) continue;
++		if (aud_fat_eq83(e, name83)) {
++			uint32_t clus = (uint32_t)le16(e + 26) | ((uint32_t)le16(e + 20) << 16);
++			if (out_clus) *out_clus = clus;
++			if (out_size) *out_size = le32(e + 28);
++			if (out_attr) *out_attr = e[11];
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++aud_fat_find(const struct aud_fat_fs *fs, uint32_t dir_clus, const char name83[11],
++    uint32_t *out_clus, uint32_t *out_size, uint8_t *out_attr)
++{
++	uint8_t *buf = kalloc_data(fs->clus_bytes > 32768u ? fs->clus_bytes : 32768u, Z_WAITOK);
++	uint32_t buf_sz = fs->clus_bytes > 32768u ? fs->clus_bytes : 32768u;
++	if (!buf) return false;
++	bool found = false;
++
++	if (dir_clus == 0 && !fs->is_fat32) {
++		uint32_t tot = fs->root_sec_cnt * fs->bps;
++		uint64_t base = (uint64_t)fs->root_start_sec * fs->bps;
++		for (uint32_t off = 0; off < tot; off += buf_sz) {
++			uint32_t chunk = (tot - off < buf_sz) ? (tot - off) : buf_sz;
++			if (!aud_fat_read_part(fs, base + off, buf, chunk)) break;
++			if (aud_fat_find_in_buf(buf, chunk, name83, out_clus, out_size, out_attr)) {
++				found = true;
++				break;
++			}
++		}
++	} else {
++		uint32_t clus = (dir_clus == 0) ? fs->root_clus : dir_clus;
++		for (unsigned guard = 0; guard < 256u && !aud_fat_is_eof(fs, clus); guard++) {
++			uint64_t off = ((uint64_t)fs->data_start_sec +
++			    (uint64_t)(clus - 2u) * fs->spc) * fs->bps;
++			if (!aud_fat_read_part(fs, off, buf, fs->clus_bytes)) break;
++			if (aud_fat_find_in_buf(buf, fs->clus_bytes, name83,
++			    out_clus, out_size, out_attr)) {
++				found = true;
++				break;
++			}
++			clus = aud_fat_next_clus(fs, clus);
++		}
++	}
++	kfree_data(buf, buf_sz);
++	return found;
++}
++
++static bool
++aud_fat_read_file_range(const struct aud_fat_fs *fs, uint32_t start_clus, uint32_t fsize,
++    uint32_t file_off, uint8_t *dst, uint32_t want, uint32_t *got_out)
++{
++	if (file_off >= fsize) {
++		if (got_out) *got_out = 0;
++		return true;
++	}
++	if (want > fsize - file_off) want = fsize - file_off;
++	uint32_t skip_clus = file_off / fs->clus_bytes;
++	uint32_t in_clus = file_off % fs->clus_bytes;
++	uint32_t clus = start_clus;
++	for (uint32_t i = 0; i < skip_clus; i++) {
++		if (aud_fat_is_eof(fs, clus)) return false;
++		clus = aud_fat_next_clus(fs, clus);
++	}
++	uint32_t done = 0;
++	while (done < want) {
++		if (aud_fat_is_eof(fs, clus)) return false;
++		uint64_t off = ((uint64_t)fs->data_start_sec +
++		    (uint64_t)(clus - 2u) * fs->spc) * fs->bps + in_clus;
++		uint32_t avail = fs->clus_bytes - in_clus;
++		uint32_t take = (want - done < avail) ? (want - done) : avail;
++		if (!aud_fat_read_part(fs, off, dst + done, take)) return false;
++		done += take;
++		in_clus = 0;
++		if (done < want) clus = aud_fat_next_clus(fs, clus);
++	}
++	if (got_out) *got_out = done;
++	return true;
++}
++
++static bool
++aud_fat_mount_modem(struct aud_fat_fs *fs)
++{
++	bzero(fs, sizeof(*fs));
++	uint8_t blk[512];
++	if (santoni_sdhci_read_raw_blocks(1u, 1u, blk) != 0) {
++		printf("UGG AUDIO: failed reading GPT header\n");
++		return false;
++	}
++	if (memcmp(blk, "EFI PART", 8) != 0) {
++		printf("UGG AUDIO: invalid GPT signature\n");
++		return false;
++	}
++	uint64_t part_lba = le64(blk + 72);
++	uint32_t num_parts = le32(blk + 80);
++	uint32_t ent_sz = le32(blk + 84);
++	if (ent_sz < 128u || ent_sz > 512u || num_parts == 0) return false;
++	if (num_parts > 128u) num_parts = 128u;
++
++	uint32_t ents_per_blk = 512u / ent_sz;
++	uint32_t nblks = (num_parts + ents_per_blk - 1u) / ents_per_blk;
++	bool found_modem = false;
++	for (uint32_t b = 0; b < nblks && !found_modem; b++) {
++		if (santoni_sdhci_read_raw_blocks(part_lba + b, 1u, blk) != 0) return false;
++		for (uint32_t i = 0; i < ents_per_blk; i++) {
++			const uint8_t *e = blk + i * ent_sz;
++			uint64_t first = le64(e + 32);
++			uint64_t last = le64(e + 40);
++			if (first == 0 || last < first) continue;
++			char pname[16];
++			for (int k = 0; k < 15; k++) {
++				uint16_t ch = le16(e + 56 + 2 * k);
++				if (ch >= 'A' && ch <= 'Z') ch += 32;
++				pname[k] = (ch < 128) ? (char)ch : '?';
++			}
++			pname[15] = '\0';
++			if (strcmp(pname, "modem") == 0) {
++				fs->part_lba = first;
++				fs->part_nblocks = last - first + 1u;
++				found_modem = true;
++				break;
++			}
++		}
++	}
++	if (!found_modem) {
++		printf("UGG AUDIO: GPT 'modem' partition not found\n");
++		return false;
++	}
++	if (santoni_sdhci_read_raw_blocks(fs->part_lba, 1u, blk) != 0) {
++		printf("UGG AUDIO: failed reading modem BPB\n");
++		return false;
++	}
++	fs->bps = le16(blk + 11);
++	fs->spc = blk[13];
++	uint32_t rsvd = le16(blk + 14);
++	uint32_t nfats = blk[16];
++	uint32_t root_cnt = le16(blk + 17);
++	uint32_t fatsz = le16(blk + 22);
++	if (fatsz == 0) fatsz = le32(blk + 36);
++	if (fs->bps < 512u || fs->bps > 4096u || fs->spc == 0 || fatsz == 0 || nfats == 0) {
++		printf("UGG AUDIO: invalid FAT BPB bps=%u spc=%u nfats=%u fatsz=%u\n",
++		    fs->bps, fs->spc, nfats, fatsz);
++		return false;
++	}
++	fs->is_fat32 = (root_cnt == 0);
++	fs->clus_bytes = fs->bps * fs->spc;
++	fs->fat_start_sec = rsvd;
++	fs->root_start_sec = rsvd + nfats * fatsz;
++	fs->root_sec_cnt = ((root_cnt * 32u) + fs->bps - 1u) / fs->bps;
++	fs->data_start_sec = fs->root_start_sec + fs->root_sec_cnt;
++	fs->root_clus = fs->is_fat32 ? le32(blk + 44) : 0;
++
++	uint32_t dir_clus = 0, dir_sz = 0;
++	uint8_t dir_attr = 0;
++	if (!aud_fat_find(fs, 0, "IMAGE      ", &dir_clus, &dir_sz, &dir_attr) ||
++	    !(dir_attr & 0x10u)) {
++		printf("UGG AUDIO: IMAGE dir not found in modem FAT\n");
++		return false;
++	}
++	fs->img_dir_clus = dir_clus;
++	fs->valid = true;
++	printf("UGG AUDIO: mounted eMMC modem FAT%u (lba=%llu blks=%llu bps=%u spc=%u img_clus=%u)\n",
++	    fs->is_fat32 ? 32u : 16u, (unsigned long long)fs->part_lba,
++	    (unsigned long long)fs->part_nblocks, fs->bps, fs->spc, fs->img_dir_clus);
++	return true;
++}
++
++/* ---- SMEM + SMD edge 1 (ADSP, remote-pid=2, IPC bit 8) ---- */
++static vm_offset_t
++aud_smem_find_in_part(vm_offset_t sm, uint32_t part_off, uint32_t part_sz,
++    uint16_t wh0, uint16_t wh1, uint32_t item, uint32_t *out_sz)
++{
++	if (part_off == 0 || part_sz < 64u || (uint64_t)part_off + part_sz > AUD_SMEM_SIZE) {
++		return 0;
++	}
++	vm_offset_t p = sm + part_off;
++	if (a_rd32(p, 0) != AUD_SMEM_PART_MAGIC) return 0;
++	uint32_t hosts = a_rd32(p, 4);
++	uint16_t h0 = (uint16_t)(hosts & 0xffffu);
++	uint16_t h1 = (uint16_t)(hosts >> 16);
++	if (!((h0 == wh0 && h1 == wh1) || (h0 == wh1 && h1 == wh0))) return 0;
++	uint32_t psz = a_rd32(p, 8);
++	uint32_t fre = a_rd32(p, 12);
++	if (psz != part_sz || fre > psz) return 0;
++	uint32_t off = 32u;
++	while (off + 16u <= fre && off + 16u <= psz) {
++		uint32_t w0 = a_rd32(p, off);
++		uint16_t canary = (uint16_t)(w0 & 0xffffu);
++		uint16_t id = (uint16_t)(w0 >> 16);
++		if (canary != AUD_SMEM_PRIV_CANARY) break;
++		uint32_t sz = a_rd32(p, off + 4);
++		uint32_t pad = a_rd32(p, off + 8);
++		uint16_t pdata = (uint16_t)(pad & 0xffffu);
++		uint16_t phdr = (uint16_t)(pad >> 16);
++		if (id == item && sz >= pdata && off + 16u + phdr + sz <= psz) {
++			if (out_sz) *out_sz = sz - pdata;
++			return p + off + 16u + phdr;
++		}
++		if (16u + phdr + sz == 0) break;
++		off += 16u + phdr + sz;
++	}
++	return 0;
++}
++
++static vm_offset_t
++aud_smem_get_adsp(uint32_t item, uint32_t *out_sz)
++{
++	if (aud_smem_va == 0) return 0;
++	vm_offset_t pt = aud_smem_va + AUD_SMEM_PTABLE_OFF;
++	if (a_rd32(pt, 0) == AUD_SMEM_PTABLE_MAGIC) {
++		uint32_t n = a_rd32(pt, 8);
++		if (n > 32u) n = 32u;
++		for (int pass = 0; pass < 2; pass++) {
++			uint16_t wh0 = (pass == 0) ? AUD_SMEM_HOST_APPS : AUD_SMEM_HOST_GLOBAL;
++			uint16_t wh1 = (pass == 0) ? AUD_SMEM_HOST_ADSP : AUD_SMEM_HOST_GLOBAL;
++			for (uint32_t i = 0; i < n; i++) {
++				vm_offset_t e = pt + 32u + 48u * i;
++				uint32_t off = a_rd32(e, 0);
++				uint32_t sz = a_rd32(e, 4);
++				vm_offset_t hit = aud_smem_find_in_part(aud_smem_va, off, sz,
++				    wh0, wh1, item, out_sz);
++				if (hit != 0) return hit;
++			}
++		}
++	}
++	if (item < 512u) {
++		vm_offset_t te = aud_smem_va + AUD_SMEM_TOC_OFF + 16u * item;
++		uint32_t alloc = a_rd32(te, 0);
++		uint32_t off = a_rd32(te, 4);
++		uint32_t sz = a_rd32(te, 8);
++		uint32_t aux = a_rd32(te, 12) & ~3u;
++		if (alloc && sz && (aux == 0 || aux == AUD_SMEM_PA) &&
++		    (uint64_t)off + sz <= AUD_SMEM_SIZE) {
++			if (out_sz) *out_sz = sz;
++			return aud_smem_va + off;
++		}
++	}
++	return 0;
++}
++
++static inline void
++aud_ring_adsp_ipc(void)
++{
++	if (aud_ipc_va != 0) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		a_wr32(aud_ipc_va, 0x08u, 1u << AUD_ADSP_IPC_BIT);
++	}
++}
++
++static void
++aud_smd_write_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *head,
++    const void *src, uint32_t len, bool word)
++{
++	const uint8_t *p = (const uint8_t *)src;
++	uint32_t h = *head;
++	uint32_t i = 0;
++	while (i < len) {
++		if (word && ((h & 3u) == 0) && (i + 4u <= len)) {
++			uint32_t w;
++			memcpy(&w, p + i, 4);
++			*(volatile uint32_t *)(fifo + h) = w;
++			h += 4u;
++			i += 4u;
++		} else {
++			*(volatile uint8_t *)(fifo + h) = p[i++];
++			h++;
++		}
++		if (h >= fsz) h = 0;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	*head = h;
++}
++
++static void
++aud_smd_read_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *tail,
++    void *dst, uint32_t len, bool word)
++{
++	uint8_t *p = (uint8_t *)dst;
++	uint32_t t = *tail;
++	uint32_t i = 0;
++	__asm__ volatile("dmb ish" ::: "memory");
++	while (i < len) {
++		if (word && ((t & 3u) == 0) && (i + 4u <= len)) {
++			uint32_t w = *(volatile uint32_t *)(fifo + t);
++			memcpy(p + i, &w, 4);
++			t += 4u;
++			i += 4u;
++		} else {
++			p[i++] = *(volatile uint8_t *)(fifo + t);
++			t++;
++		}
++		if (t >= fsz) t = 0;
++	}
++	*tail = t;
++}
++
++static inline void
++aud_smd_set_flag(const struct aud_smd_chan *ch, vm_offset_t info, uint32_t idx, uint32_t val)
++{
++	if (ch->word_info) {
++		a_wr32(info, 4u + 4u * idx, val);
++	} else {
++		*(volatile uint8_t *)(info + 4u + idx) = (uint8_t)val;
++		__asm__ volatile("dmb ish" ::: "memory");
++	}
++}
++
++static bool
++aud_smd_open_apr(void)
++{
++	static const struct { uint32_t alloc, info, fifo; } tbls[2] = {
++		{ 13u,  14u,  338u },
++		{ 266u, 138u, 202u },
++	};
++	for (unsigned attempt = 0; attempt < 60; attempt++) {
++		for (unsigned t = 0; t < 2; t++) {
++			uint32_t asz = 0;
++			vm_offset_t a = aud_smem_get_adsp(tbls[t].alloc, &asz);
++			if (a == 0 || asz < 32u) continue;
++			uint32_t nent = asz / 32u;
++			if (nent > 64u) nent = 64u;
++			for (uint32_t i = 0; i < nent; i++) {
++				vm_offset_t e = a + 32u * i;
++				char name[21];
++				for (int c = 0; c < 20; c++) {
++					name[c] = (char)*(volatile uint8_t *)(e + c);
++				}
++				name[20] = '\0';
++				uint32_t flags = a_rd32(e, 24);
++				uint32_t ref = a_rd32(e, 28);
++				if (!ref || !(flags & AUD_SMD_FLAG_PACKET) ||
++				    (flags & 0xffu) != AUD_SMD_EDGE_ADSP) {
++					continue;
++				}
++				if (strcmp(name, "apr_audio_svc") != 0) {
++					if (attempt == 15 || attempt == 55) {
++						printf("UGG AUDIO: edge1 SMD ch='%s' flags=0x%x\n", name, flags);
++					}
++					continue;
++				}
++				uint32_t cid = a_rd32(e, 20);
++				uint32_t isz = 0, fsz = 0;
++				vm_offset_t info = aud_smem_get_adsp(tbls[t].info + cid, &isz);
++				vm_offset_t fifo = aud_smem_get_adsp(tbls[t].fifo + cid, &fsz);
++				bool word = (isz == 88u);
++				if (info == 0 || fifo == 0 || (!word && isz != 40u) || fsz < 256u) {
++					continue;
++				}
++				struct aud_smd_chan *ch = &aud_apr_ch;
++				uint32_t half = word ? 44u : 20u;
++				ch->word_info = word;
++				ch->tail_off = word ? 36u : 12u;
++				ch->head_off = word ? 40u : 16u;
++				ch->txinfo = info;
++				ch->rxinfo = info + half;
++				ch->half_fifo = fsz / 2u;
++				ch->txfifo = fifo;
++				ch->rxfifo = fifo + ch->half_fifo;
++
++				printf("UGG AUDIO: found apr_audio_svc cid=%u half_fifo=%u word=%u tx_st=%u rx_st=%u\n",
++				    cid, ch->half_fifo, word ? 1u : 0u,
++				    a_rd32(ch->txinfo, 0), a_rd32(ch->rxinfo, 0));
++
++				a_wr32(ch->txinfo, ch->tail_off, 0);
++				a_wr32(ch->txinfo, ch->head_off, 0);
++				a_wr32(ch->txinfo, 0, 1u); /* SMD_OPENING */
++				for (uint32_t f = 0; f < 8u; f++) {
++					uint32_t v = (f == 0 || f == 1 || f == 2 || f == 6) ? 1u : 0u;
++					aud_smd_set_flag(ch, ch->txinfo, f, v);
++				}
++				aud_ring_adsp_ipc();
++
++				for (unsigned ms = 0; ms < 2000; ms += 10) {
++					uint32_t st = a_rd32(ch->rxinfo, 0);
++					if (st == 1u || st == 2u) break;
++					aud_sleep_ms(10);
++				}
++				a_wr32(ch->txinfo, 0, 2u); /* SMD_OPENED */
++				aud_smd_set_flag(ch, ch->txinfo, 6u, 1u);
++				aud_ring_adsp_ipc();
++
++				for (unsigned ms = 0; ms < 2000; ms += 10) {
++					if (a_rd32(ch->rxinfo, 0) == 2u) break;
++					aud_sleep_ms(10);
++				}
++				aud_smd_set_flag(ch, ch->rxinfo, 6u, 0u);
++				printf("UGG AUDIO: apr_audio_svc open tx_st=%u rx_st=%u\n",
++				    a_rd32(ch->txinfo, 0), a_rd32(ch->rxinfo, 0));
++				return a_rd32(ch->rxinfo, 0) == 2u;
++			}
++		}
++		aud_sleep_ms(100);
++	}
++	printf("UGG AUDIO: apr_audio_svc channel not found on SMD edge 1\n");
++	return false;
++}
++
++static bool
++aud_smd_send_pkt(const void *data, uint32_t len)
++{
++	const struct aud_smd_chan *ch = &aud_apr_ch;
++	uint32_t shdr[5] = { len, 0u, 0u, 0u, 0u };
++	for (unsigned w = 0; w < 500; w++) {
++		uint32_t th = a_rd32(ch->txinfo, ch->head_off);
++		uint32_t tt = a_rd32(ch->txinfo, ch->tail_off);
++		uint32_t used = (th >= tt) ? (th - tt) : (ch->half_fifo - tt + th);
++		if (ch->half_fifo - used > 20u + len + 4u) {
++			aud_smd_write_ring(ch->txfifo, ch->half_fifo, &th,
++			    shdr, sizeof(shdr), ch->word_info);
++			aud_smd_write_ring(ch->txfifo, ch->half_fifo, &th,
++			    data, len, ch->word_info);
++			a_wr32(ch->txinfo, ch->head_off, th);
++			aud_smd_set_flag(ch, ch->txinfo, 4u, 1u); /* fHEAD */
++			aud_ring_adsp_ipc();
++			return true;
++		}
++		aud_sleep_ms(2);
++	}
++	printf("UGG AUDIO: apr_audio_svc tx full (len=%u)\n", len);
++	return false;
++}
++
++static uint32_t
++aud_smd_try_recv_pkt(uint8_t *buf, uint32_t cap)
++{
++	const struct aud_smd_chan *ch = &aud_apr_ch;
++	uint32_t rhead = a_rd32(ch->rxinfo, ch->head_off);
++	uint32_t rtail = a_rd32(ch->rxinfo, ch->tail_off);
++	uint32_t avail = (rhead >= rtail) ? (rhead - rtail) : (ch->half_fifo - rtail + rhead);
++	if (avail < 20u) return 0;
++	uint32_t rhdr[5];
++	aud_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, rhdr, sizeof(rhdr), ch->word_info);
++	uint32_t plen = rhdr[0];
++	if (plen == 0 || avail < 20u + plen) return 0;
++	uint32_t to_read = (plen < cap) ? plen : cap;
++	aud_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, buf, to_read, ch->word_info);
++	for (uint32_t k = to_read; k < plen; k++) {
++		if (++rtail >= ch->half_fifo) rtail = 0;
++	}
++	a_wr32(ch->rxinfo, ch->tail_off, rtail);
++	aud_smd_set_flag(ch, ch->rxinfo, 5u, 1u); /* fTAIL */
++	aud_ring_adsp_ipc();
++	return plen;
++}
++
++/* ---- APR RPC helper ---- */
++static uint8_t aud_apr_rx[512];
++
++static int
++aud_apr_rpc(uint8_t svc_id, uint16_t src_port, uint16_t dest_port,
++    uint32_t token, uint32_t opcode, const void *pl, uint32_t plen,
++    uint32_t alt_rsp_opcode, uint8_t *rsp_pl, uint32_t rsp_cap,
++    uint32_t *rsp_len_out, uint32_t *status_out, unsigned timeout_ms)
++{
++	uint8_t tx[256];
++	uint32_t total = (uint32_t)sizeof(struct aud_apr_hdr) + plen;
++	if (total > sizeof(tx)) return EINVAL;
++
++	struct aud_apr_hdr hdr;
++	hdr.hdr_field   = APR_SEQ_CMD_HDR_FIELD;
++	hdr.pkt_size    = (uint16_t)total;
++	hdr.src_svc     = svc_id;
++	hdr.src_domain  = APR_DOMAIN_APPS;
++	hdr.src_port    = src_port;
++	hdr.dest_svc    = svc_id;
++	hdr.dest_domain = APR_DOMAIN_ADSP;
++	hdr.dest_port   = dest_port;
++	hdr.token       = token;
++	hdr.opcode      = opcode;
++	memcpy(tx, &hdr, sizeof(hdr));
++	if (plen > 0 && pl != NULL) memcpy(tx + sizeof(hdr), pl, plen);
++
++	if (!aud_smd_send_pkt(tx, total)) return EIO;
++
++	unsigned unexp = 0;
++	for (unsigned ms = 0; ms < timeout_ms; ms += 2) {
++		uint32_t r = aud_smd_try_recv_pkt(aud_apr_rx, sizeof(aud_apr_rx));
++		if (r < sizeof(struct aud_apr_hdr)) {
++			aud_sleep_ms(2);
++			continue;
++		}
++		struct aud_apr_hdr rh;
++		memcpy(&rh, aud_apr_rx, sizeof(rh));
++		/*
++		 * Qualcomm ADSP APR replies often include an optional header
++		 * beyond the base 20-byte struct apr_hdr (Linux apr.c uses
++		 * APR_HDR_FIELD_SIZE_BYTES(hdr->hdr_field) to locate payload!).
++		 */
++		uint32_t hdr_size = ((uint32_t)(rh.hdr_field & 0x00F0u) >> 4) * 4u;
++		uint32_t got_bytes = (r < sizeof(aud_apr_rx)) ? r : (uint32_t)sizeof(aud_apr_rx);
++		if (hdr_size < sizeof(rh) || hdr_size > got_bytes) {
++			printf("UGG AUDIO: bad APR hdr_size=%u (hf=0x%04x r=%u op=0x%x)\n",
++			    hdr_size, rh.hdr_field, r, rh.opcode);
++			continue;
++		}
++		uint32_t rplen = got_bytes - hdr_size;
++		const uint8_t *pl_ptr = aud_apr_rx + hdr_size;
++
++		if (rh.opcode == APR_RSP_ACCEPTED) {
++			continue;
++		}
++		if (rh.opcode == APR_BASIC_RSP_RESULT && rplen >= sizeof(struct aud_apr_basic_rsp)) {
++			struct aud_apr_basic_rsp br;
++			memcpy(&br, pl_ptr, sizeof(br));
++			if (br.opcode == opcode) {
++				if (status_out) *status_out = br.status;
++				if (rsp_len_out) *rsp_len_out = 0;
++				return (br.status == 0) ? 0 : EIO;
++			}
++		}
++		if (alt_rsp_opcode != 0 && rh.opcode == alt_rsp_opcode) {
++			uint32_t copy = (rplen < rsp_cap) ? rplen : rsp_cap;
++			if (rsp_pl && copy > 0) memcpy(rsp_pl, pl_ptr, copy);
++			if (rsp_len_out) *rsp_len_out = rplen;
++			if (status_out) *status_out = 0;
++			if (svc_id == APR_SVC_ADSP_CORE) {
++				printf("UGG AUDIO: APR core rsp op=0x%x hf=0x%04x(hsz=%u) rplen=%u\n",
++				    rh.opcode, rh.hdr_field, hdr_size, rplen);
++			}
++			return 0;
++		}
++		if (++unexp <= 4u) {
++			printf("UGG AUDIO: APR other rx svc=%u->%u hf=0x%04x(hsz=%u) op=0x%x rplen=%u w0=0x%x\n",
++			    rh.src_svc, rh.dest_svc, rh.hdr_field, hdr_size, rh.opcode, rplen,
++			    rplen >= 4u ? le32(pl_ptr) : 0u);
++		}
++	}
++	printf("UGG AUDIO: APR timeout svc=%u op=0x%x\n", svc_id, opcode);
++	return ETIMEDOUT;
++}
++
++/* ---- PM8937 SPMI PMIC Arbiter v2 R/W (SID 1, anlg-cdc@0xf000..0xf1ff) ---- */
++static vm_offset_t aud_spmi_core;
++static vm_offset_t aud_spmi_obs[AUD_SPMI_APID_MAX];
++static vm_offset_t aud_spmi_chn[AUD_SPMI_APID_MAX];
++static int aud_spmi_apid_f0 = -1;
++static int aud_spmi_apid_f1 = -1;
++
++static int
++aud_spmi_find_apid(uint8_t sid, uint8_t periph)
++{
++	if (!aud_spmi_core) {
++		aud_spmi_core = ml_io_map(AUD_SPMI_CORE_PA, 0x1000u);
++		if (!aud_spmi_core) return -1;
++	}
++	uint16_t ppid = (uint16_t)(((uint16_t)sid << 8) | periph);
++	for (uint32_t i = 0; i < AUD_SPMI_APID_MAX; i++) {
++		uint32_t map = *(volatile uint32_t *)(aud_spmi_core + 0x800u + 4u * i);
++		if (map != 0 && ((map >> 8) & 0xfffu) == ppid) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static bool
++aud_spmi_read8(uint16_t addr, uint8_t *out)
++{
++	uint8_t periph = (uint8_t)((addr >> 8) & 0xffu);
++	int apid = (periph == 0xf0u) ? aud_spmi_apid_f0 :
++	    ((periph == 0xf1u) ? aud_spmi_apid_f1 : aud_spmi_find_apid(1u, periph));
++	if (apid < 0) return false;
++	if (!aud_spmi_obs[apid]) {
++		aud_spmi_obs[apid] = ml_io_map(AUD_SPMI_OBSRVR_PA + 0x8000UL * (uint32_t)apid, 0x1000u);
++		if (!aud_spmi_obs[apid]) return false;
++	}
++	vm_offset_t obs = aud_spmi_obs[apid];
++	*(volatile uint32_t *)(obs + 0x00u) = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (int i = 0; i < 2000; i++) {
++		uint32_t st = *(volatile uint32_t *)(obs + 0x08u);
++		if (st & 1u) {
++			if (st & 0x0eu) return false;
++			*out = (uint8_t)(*(volatile uint32_t *)(obs + 0x18u) & 0xffu);
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++aud_spmi_write8(uint16_t addr, uint8_t val)
++{
++	uint8_t periph = (uint8_t)((addr >> 8) & 0xffu);
++	int apid = (periph == 0xf0u) ? aud_spmi_apid_f0 :
++	    ((periph == 0xf1u) ? aud_spmi_apid_f1 : aud_spmi_find_apid(1u, periph));
++	if (apid < 0) return false;
++	if (!aud_spmi_chn[apid]) {
++		aud_spmi_chn[apid] = ml_io_map(AUD_SPMI_CHNLS_PA + 0x8000UL * (uint32_t)apid, 0x1000u);
++		if (!aud_spmi_chn[apid]) return false;
++	}
++	vm_offset_t chn = aud_spmi_chn[apid];
++	*(volatile uint32_t *)(chn + 0x10u) = (uint32_t)val; /* WDATA0 */
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(chn + 0x00u) = (0u << 27) | ((uint32_t)(addr & 0xffu) << 4); /* EXT_WRITEL */
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (int i = 0; i < 2000; i++) {
++		uint32_t st = *(volatile uint32_t *)(chn + 0x08u);
++		if (st & 1u) {
++			return (st & 0x0eu) == 0;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++aud_spmi_upd8(uint16_t addr, uint8_t mask, uint8_t val)
++{
++	uint8_t cur = 0;
++	if (!aud_spmi_read8(addr, &cur)) return false;
++	return aud_spmi_write8(addr, (uint8_t)((cur & ~mask) | (val & mask)));
++}
++
++/* ---- TLMM GPIO helper ---- */
++static void
++aud_tlmm_set_func(uint32_t pin, uint32_t cfg)
++{
++	vm_offset_t p = ml_io_map(AUD_TLMM_PA + pin * 0x1000UL, 0x1000u);
++	if (p) {
++		a_wr32(p, 0x00u, cfg);
++	}
++}
++
++static void
++aud_tlmm_set_out(uint32_t pin, int high, uint32_t cfg)
++{
++	vm_offset_t p = ml_io_map(AUD_TLMM_PA + pin * 0x1000UL, 0x1000u);
++	if (p) {
++		/* MSM8937/8940 TLMM GPIO_IN_OUT (+0x04): bit 0 = IN (RO), bit 1 = OUT! */
++		uint32_t outv = high ? (1u << 1) : 0u;
++		a_wr32(p, 0x04u, outv);
++		a_wr32(p, 0x00u, cfg);
++		a_wr32(p, 0x04u, outv);
++	}
++}
++
++static void
++aud_tlmm_read(uint32_t pin, uint32_t *cfg_out, uint32_t *io_out)
++{
++	vm_offset_t p = ml_io_map(AUD_TLMM_PA + pin * 0x1000UL, 0x1000u);
++	if (p) {
++		*cfg_out = a_rd32(p, 0x00u);
++		*io_out = a_rd32(p, 0x04u);
++	} else {
++		*cfg_out = 0;
++		*io_out = 0;
++	}
++}
++
++/* ---- ADSP PAS Boot (PAS ID 1) ---- */
++static bool
++aud_boot_adsp_pas(void)
++{
++	struct aud_fat_fs fs;
++	if (!aud_fat_mount_modem(&fs)) return false;
++
++	uint32_t mdt_clus = 0, mdt_sz = 0;
++	uint8_t mdt_attr = 0;
++	if (!aud_fat_find(&fs, fs.img_dir_clus, "ADSP    MDT", &mdt_clus, &mdt_sz, &mdt_attr)) {
++		printf("UGG AUDIO: IMAGE/ADSP.MDT not found in modem partition\n");
++		return false;
++	}
++	if (mdt_sz < sizeof(struct aud_elf32_hdr) || mdt_sz > AUD_ADSP_MDT_BUF_SIZE) {
++		printf("UGG AUDIO: bad ADSP.MDT size=%u\n", mdt_sz);
++		return false;
++	}
++
++	vm_offset_t mdt_va = 0;
++	if (kmem_alloc_contig(kernel_map, &mdt_va, AUD_ADSP_MDT_BUF_SIZE, 0xfffu, 0, 0,
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("UGG AUDIO: MDT DMA alloc failed\n");
++		return false;
++	}
++	uint64_t mdt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)mdt_va));
++	if (mdt_pa == 0 || mdt_pa >= 0x100000000ull) {
++		printf("UGG AUDIO: invalid MDT pa 0x%llx\n", (unsigned long long)mdt_pa);
++		return false;
++	}
++	uint32_t mdt_got = 0;
++	if (!aud_fat_read_file_range(&fs, mdt_clus, mdt_sz, 0, (uint8_t *)mdt_va, mdt_sz, &mdt_got) ||
++	    mdt_got != mdt_sz) {
++		printf("UGG AUDIO: failed reading ADSP.MDT\n");
++		return false;
++	}
++	const struct aud_elf32_hdr *eh = (const struct aud_elf32_hdr *)mdt_va;
++	if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
++	    eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
++	    eh->e_ident[4] != 1 || eh->e_phnum == 0 || eh->e_phnum > 64u ||
++	    (uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(struct aud_elf32_phdr) > mdt_sz) {
++		printf("UGG AUDIO: invalid ADSP.MDT ELF32 header (phnum=%u)\n", eh->e_phnum);
++		return false;
++	}
++	printf("UGG AUDIO: loaded IMAGE/ADSP.MDT (%u B, phnum=%u, pa=0x%llx)\n",
++	    mdt_sz, eh->e_phnum, (unsigned long long)mdt_pa);
++
++	sweet_dcache_flush(mdt_va, AUD_ADSP_MDT_BUF_SIZE);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* Vote PM8937 audio rails & ADSP clocks via shared RPM-SMD channel */
++	bool mx = ugg_qcom_rpm_vote_vlvl(AUD_RPM_RSC_LDOA, 3u, 0x180u, "aud_L3_mx");
++	bool cx = ugg_qcom_rpm_vote_vlvl(AUD_RPM_RSC_SMPA, 2u, 0x200u, "aud_S2_cx");
++	bool l5 = ugg_qcom_rpm_vote(AUD_RPM_RSC_LDOA, 5u, 1800000u, true, 10u, "aud_L5_io");
++	bool s4 = ugg_qcom_rpm_vote(AUD_RPM_RSC_SMPA, 4u, 2050000u, true, 260u, "aud_S4_pa");
++	bool bb = ugg_qcom_rpm_vote(AUD_RPM_RSC_CLKA, 1u, 0u, false, 0u, "aud_clka1_bb1");
++	printf("UGG AUDIO: RPM votes MX=%u CX=%u L5=%u S4=%u BB1=%u\n",
++	    mx ? 1u : 0u, cx ? 1u : 0u, l5 ? 1u : 0u, s4 ? 1u : 0u, bb ? 1u : 0u);
++
++	ugg_qcom_pas_lock();
++	ugg_qcom_ce1_enable();
++	bool use64 = ugg_qcom_scm_use64();
++	uint64_t r1 = 0;
++
++	int32_t rc = ugg_qcom_scm_call(use64, AUD_SCM_PAS_SUPPORTED,
++	    AUD_SCM_ARGS1(0), AUD_PAS_ID_ADSP, 0, 0, &r1);
++	printf("UGG AUDIO: PAS_SUPPORTED(id=1) rc=%d supported=%llu\n",
++	    rc, (unsigned long long)r1);
++	if (rc != 0 || r1 == 0) {
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++
++	rc = ugg_qcom_scm_call(use64, AUD_SCM_PAS_INIT_IMAGE,
++	    AUD_SCM_ARGS2(0, 2), AUD_PAS_ID_ADSP, mdt_pa, 0, &r1);
++	printf("UGG AUDIO: PAS_INIT_IMAGE(id=1) rc=%d r1=0x%llx\n", rc, (unsigned long long)r1);
++	if (rc != 0) {
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++
++	rc = ugg_qcom_scm_call(use64, AUD_SCM_PAS_MEM_SETUP,
++	    AUD_SCM_ARGS3(0, 0, 0), AUD_PAS_ID_ADSP, AUD_ADSP_FW_PA, AUD_ADSP_FW_SIZE, &r1);
++	printf("UGG AUDIO: PAS_MEM_SETUP(id=1, 0x%x, 0x%x) rc=%d r1=0x%llx\n",
++	    AUD_ADSP_FW_PA, AUD_ADSP_FW_SIZE, rc, (unsigned long long)r1);
++	if (rc != 0) {
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++
++	/* Load ELF32 PT_LOAD segments into adsp_mem @ 0x8d200000 */
++	const struct aud_elf32_phdr *ph = (const struct aud_elf32_phdr *)(mdt_va + eh->e_phoff);
++	uint32_t min_pa = 0xffffffffu, max_pa = 0;
++	bool relocate = false;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != 1 || (ph[i].p_flags & 0x07000000u) == 0x02000000u ||
++		    ph[i].p_memsz == 0) {
++			continue;
++		}
++		if (ph[i].p_flags & (1u << 27)) relocate = true;
++		if (ph[i].p_paddr < min_pa) min_pa = ph[i].p_paddr;
++		if (ph[i].p_paddr + ph[i].p_memsz > max_pa) max_pa = ph[i].p_paddr + ph[i].p_memsz;
++	}
++	min_pa &= ~0xfffu;
++	if (min_pa >= max_pa || (max_pa - min_pa) > AUD_ADSP_FW_SIZE) {
++		printf("UGG AUDIO: invalid ADSP ELF span 0x%x..0x%x (reloc=%u)\n",
++		    min_pa, max_pa, relocate ? 1u : 0u);
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++
++	uint8_t *tmp = kalloc_data(AUD_FW_CHUNK_SIZE, Z_WAITOK);
++	vm_offset_t wva = ml_io_map(AUD_ADSP_FW_PA, 0x20000u);
++	if (!tmp || !wva) {
++		if (tmp) kfree_data(tmp, AUD_FW_CHUNK_SIZE);
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++
++	unsigned loaded = 0;
++	bool load_ok = true;
++	for (unsigned i = 0; i < eh->e_phnum && load_ok; i++) {
++		if (ph[i].p_type != 1 || (ph[i].p_flags & 0x07000000u) == 0x02000000u ||
++		    ph[i].p_memsz == 0) {
++			continue;
++		}
++		uint32_t rel = (relocate || ph[i].p_paddr < AUD_ADSP_FW_PA)
++		    ? (ph[i].p_paddr - min_pa) : (ph[i].p_paddr - AUD_ADSP_FW_PA);
++		uint32_t seg_pa = AUD_ADSP_FW_PA + rel;
++		if (rel + ph[i].p_memsz > AUD_ADSP_FW_SIZE) {
++			printf("UGG AUDIO: seg %u out of range rel=0x%x sz=0x%x\n",
++			    i, rel, ph[i].p_memsz);
++			load_ok = false;
++			break;
++		}
++		if (ph[i].p_filesz > 0) {
++			char n83[12];
++			snprintf(n83, sizeof(n83), "ADSP    B%02u", i);
++			uint32_t sclus = 0, ssz = 0;
++			uint8_t sattr = 0;
++			if (!aud_fat_find(&fs, fs.img_dir_clus, n83, &sclus, &ssz, &sattr)) {
++				printf("UGG AUDIO: missing IMAGE/ADSP.B%02u\n", i);
++				load_ok = false;
++				break;
++			}
++			uint32_t done = 0;
++			while (done < ph[i].p_filesz) {
++				uint32_t want = ph[i].p_filesz - done;
++				if (want > AUD_FW_CHUNK_SIZE) want = AUD_FW_CHUNK_SIZE;
++				uint32_t got = 0;
++				if (!aud_fat_read_file_range(&fs, sclus, ssz, done, tmp, want, &got) ||
++				    got == 0) {
++					printf("UGG AUDIO: read failed IMAGE/ADSP.B%02u off=%u\n", i, done);
++					load_ok = false;
++					break;
++				}
++				uint32_t pa_base = (seg_pa + done) & ~0xfffu;
++				uint32_t pa_off = (seg_pa + done) & 0xfffu;
++				uint32_t map_sz = (pa_off + got + 0xfffu) & ~0xfffu;
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
++				aud_io_copy_in(wva + pa_off, tmp, got);
++				done += got;
++			}
++			loaded++;
++		}
++		if (load_ok && ph[i].p_memsz > ph[i].p_filesz) {
++			uint32_t zpos = seg_pa + ph[i].p_filesz;
++			uint32_t zrem = ph[i].p_memsz - ph[i].p_filesz;
++			while (zrem > 0) {
++				uint32_t zstep = (zrem > AUD_FW_CHUNK_SIZE) ? AUD_FW_CHUNK_SIZE : zrem;
++				uint32_t pa_base = zpos & ~0xfffu;
++				uint32_t pa_off = zpos & 0xfffu;
++				uint32_t map_sz = (pa_off + zstep + 0xfffu) & ~0xfffu;
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
++				aud_io_zero(wva + pa_off, zstep);
++				zpos += zstep;
++				zrem -= zstep;
++			}
++		}
++	}
++	pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++	kfree_data(tmp, AUD_FW_CHUNK_SIZE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	if (!load_ok) {
++		ugg_qcom_pas_unlock();
++		return false;
++	}
++	printf("UGG AUDIO: loaded %u ADSP ELF segments into 0x%x (span %u B, reloc=%u)\n",
++	    loaded, AUD_ADSP_FW_PA, max_pa - min_pa, relocate ? 1u : 0u);
++
++	rc = ugg_qcom_scm_call(use64, AUD_SCM_PAS_AUTH_RESET,
++	    AUD_SCM_ARGS1(0), AUD_PAS_ID_ADSP, 0, 0, &r1);
++	printf("UGG AUDIO: PAS_AUTH_AND_RESET(id=1) rc=%d r1=0x%llx\n",
++	    rc, (unsigned long long)r1);
++	ugg_qcom_pas_unlock();
++	return rc == 0;
++}
++
++/* ---- Q6CORE + Q6AFE Clock helpers ---- */
++static bool
++aud_q6afe_set_clocks(void)
++{
++	uint8_t rsp[256];
++	uint32_t rlen = 0, st = 0;
++
++	/* 1. Wait for ADSP AVCS ready */
++	for (unsigned tries = 0; tries < 20; tries++) {
++		int err = aud_apr_rpc(APR_SVC_ADSP_CORE, 0, 0, 1u,
++		    AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0,
++		    AVCS_CMDRSP_ADSP_EVENT_GET_STATE, rsp, sizeof(rsp), &rlen, &st, 200);
++		if (err == 0 && rlen >= 4u) {
++			uint32_t state = le32(rsp);
++			printf("UGG AUDIO: Q6CORE state=0x%x (try=%u)\n", state, tries);
++			if (state != 0) break;
++		} else if (st == 0x2u) { /* ADSP_EUNSUPPORTED -> ready */
++			printf("UGG AUDIO: Q6CORE GET_STATE unsupported (assuming ready)\n");
++			break;
++		}
++		aud_sleep_ms(100);
++	}
++
++	/* 2. Query ADSP version to detect v2.6 vs v2.7/v2.8 clock API */
++	aud_adsp_build_id = 0;
++	aud_adsp_is_v26 = false;
++	if (aud_apr_rpc(APR_SVC_ADSP_CORE, 0, 0, 2u, AVCS_CMD_GET_FWK_VERSION,
++	    NULL, 0, AVCS_CMDRSP_GET_FWK_VERSION, rsp, sizeof(rsp), &rlen, &st, 500) == 0 &&
++	    rlen >= 20u) {
++		printf("UGG AUDIO: Q6CORE fwk ver=%u.%u.%u svcs=%u\n",
++		    le32(rsp), le32(rsp + 4), le32(rsp + 8), le32(rsp + 16));
++	} else if (aud_apr_rpc(APR_SVC_ADSP_CORE, 0, 0, 3u, AVCS_GET_VERSIONS,
++	    NULL, 0, AVCS_GET_VERSIONS_RSP, rsp, sizeof(rsp), &rlen, &st, 500) == 0 &&
++	    rlen >= 8u) {
++		aud_adsp_build_id = le32(rsp);
++		uint32_t nsvc = le32(rsp + 4);
++		uint32_t core_ver = 0;
++		for (uint32_t i = 0; i < nsvc && 8u + (i + 1u) * 8u <= rlen; i++) {
++			uint32_t sid = le32(rsp + 8u + i * 8u);
++			uint32_t ver = le32(rsp + 12u + i * 8u);
++			if (sid == APR_SVC_ADSP_CORE) {
++				core_ver = ver;
++				break;
++			}
++		}
++		aud_adsp_is_v26 = (core_ver == AVCS_Q6_ID_2_6);
++		printf("UGG AUDIO: Q6CORE build_id=0x%08x svcs=%u core_ver=0x%08x (v26=%u)\n",
++		    aud_adsp_build_id, nsvc, core_ver, aud_adsp_is_v26 ? 1u : 0u);
++	}
++
++	/* 3. Enable Digital Codec Core MCLK = 9.6 MHz */
++	bool mclk_ok = false;
++	if (!aud_adsp_is_v26) {
++		struct {
++			struct aud_afe_svc_set_param h;
++			struct aud_afe_clk_set c;
++		} __attribute__((packed)) p;
++		bzero(&p, sizeof(p));
++		p.h.payload_size = 12u + sizeof(p.c);
++		p.h.module_id = AFE_MODULE_CLOCK_SET;
++		p.h.param_id = AFE_PARAM_ID_CLOCK_SET;
++		p.h.param_size = sizeof(p.c);
++		p.c.minor = 1u;
++		p.c.clk_id = Q6AFE_CLK_INT_DIG_CDC_CORE;
++		p.c.freq_hz = 9600000u;
++		p.c.attri = Q6AFE_CLK_ATTR_COUPLE_NO;
++		p.c.root = 0u;
++		p.c.enable = 1u;
++		int err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 1024u, AFE_SVC_CMD_SET_PARAM,
++		    &p, sizeof(p), 0, NULL, 0, NULL, &st, 1500);
++		printf("UGG AUDIO: Q6AFE v2 MCLK 9.6MHz err=%d st=0x%x\n", err, st);
++		if (err == 0) mclk_ok = true;
++	}
++	if (!mclk_ok) {
++		struct {
++			struct aud_afe_port_set_param_v2 h;
++			struct aud_afe_dig_clk_cfg c;
++		} __attribute__((packed)) p;
++		bzero(&p, sizeof(p));
++		p.h.port_id = AFE_PORT_ID_PRIMARY_MI2S_RX;
++		p.h.payload_size = 12u + sizeof(p.c);
++		p.h.module_id = AFE_MODULE_AUDIO_DEV_IFACE;
++		p.h.param_id = AFE_PARAM_ID_DIG_CDC_CLK;
++		p.h.param_size = sizeof(p.c);
++		p.c.minor = 1u;
++		p.c.clk_val = 9600000u;
++		p.c.clk_root = 5u;
++		int err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 16u, AFE_PORT_CMD_SET_PARAM_V2,
++		    &p, sizeof(p), 0, NULL, 0, NULL, &st, 1500);
++		printf("UGG AUDIO: Q6AFE v1 DIG_CDC_CLK 9.6MHz err=%d st=0x%x\n", err, st);
++		if (err != 0) return false;
++		aud_adsp_is_v26 = true;
++	}
++
++	/* 4. Enable PRIMARY_MI2S_RX bit clock = 1.536 MHz (48kHz * 16b * 2ch) */
++	bool bclk_ok = false;
++	if (!aud_adsp_is_v26) {
++		struct {
++			struct aud_afe_svc_set_param h;
++			struct aud_afe_clk_set c;
++		} __attribute__((packed)) p;
++		bzero(&p, sizeof(p));
++		p.h.payload_size = 12u + sizeof(p.c);
++		p.h.module_id = AFE_MODULE_CLOCK_SET;
++		p.h.param_id = AFE_PARAM_ID_CLOCK_SET;
++		p.h.param_size = sizeof(p.c);
++		p.c.minor = 1u;
++		p.c.clk_id = Q6AFE_CLK_PRI_MI2S_IBIT;
++		p.c.freq_hz = 1536000u;
++		p.c.attri = Q6AFE_CLK_ATTR_COUPLE_NO;
++		p.c.root = 0u;
++		p.c.enable = 1u;
++		int err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 16u, AFE_SVC_CMD_SET_PARAM,
++		    &p, sizeof(p), 0, NULL, 0, NULL, &st, 1500);
++		printf("UGG AUDIO: Q6AFE v2 PRI_MI2S_IBIT 1.536MHz err=%d st=0x%x\n", err, st);
++		if (err == 0) bclk_ok = true;
++	}
++	if (!bclk_ok) {
++		struct {
++			struct aud_afe_port_set_param_v2 h;
++			struct aud_afe_clk_cfg c;
++		} __attribute__((packed)) p;
++		bzero(&p, sizeof(p));
++		p.h.port_id = AFE_PORT_ID_PRIMARY_MI2S_RX;
++		p.h.payload_size = 12u + sizeof(p.c);
++		p.h.module_id = AFE_MODULE_AUDIO_DEV_IFACE;
++		p.h.param_id = AFE_PARAM_ID_LPAIF_CLK_CFG;
++		p.h.param_size = sizeof(p.c);
++		p.c.minor = 1u;
++		p.c.clk_val1 = 1536000u;
++		p.c.clk_val2 = 0u;
++		p.c.clk_src = 1u;  /* INTERNAL */
++		p.c.clk_root = 0u; /* DEFAULT */
++		p.c.clk_set_mode = 1u; /* CLK1_VALID */
++		int err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 16u, AFE_PORT_CMD_SET_PARAM_V2,
++		    &p, sizeof(p), 0, NULL, 0, NULL, &st, 1500);
++		printf("UGG AUDIO: Q6AFE v1 LPAIF_BIT_CLK 1.536MHz err=%d st=0x%x\n", err, st);
++		if (err != 0) return false;
++	}
++	return true;
++}
++
++/* ---- Configure TLMM, LPASS IOMUX, Digital WCD (0xc0f0000), Analog WCD (PM8937 SPMI) ---- */
++static bool
++aud_hw_codec_init(void)
++{
++	/* 1. TLMM cdc_pdm0 lines + headphone switch OFF + input-enable ON (keep speaker amp OFF for anti-pop) */
++	aud_tlmm_set_func(69u, (2u << 2) | (3u << 6)); /* 0xc8: func 2, 8mA */
++	aud_tlmm_set_func(70u, (2u << 2) | (3u << 6));
++	aud_tlmm_set_func(71u, (2u << 2) | (3u << 6));
++	aud_tlmm_set_func(72u, (2u << 2) | (3u << 6));
++	aud_tlmm_set_func(73u, (1u << 2) | (3u << 6)); /* 0xc4: func 1, 8mA */
++	aud_tlmm_set_func(74u, (1u << 2) | (3u << 6));
++	aud_tlmm_set_out(16u, 1, (3u << 6) | (1u << 9));       /* headphones-input-enable HIGH */
++	aud_tlmm_set_out(25u, 0, (3u << 6) | (1u << 9));       /* headphones_switch LOW */
++	aud_tlmm_set_out(1u,  0, (3u << 6) | (1u << 9));       /* speaker_amp LOW until PA ready */
++
++	/* 2. LPASS spkr_iomux @ 0x0c051004 |= SPKR_CTL_PRI_WS_SLAVE_SEL_11 (bits 17:16) */
++	vm_offset_t iomux = ml_io_map(AUD_IOMUX_PA, 0x1000u);
++	if (!iomux) {
++		printf("UGG AUDIO: failed mapping spkr_iomux\n");
++		return false;
++	}
++	uint32_t spkr0 = a_rd32(iomux, 0x04u);
++	a_wr32(iomux, 0x04u, spkr0 | (1u << 17) | (1u << 16));
++	uint32_t spkr1 = a_rd32(iomux, 0x04u);
++	printf("UGG AUDIO: spkr_iomux 0x%08x -> 0x%08x\n", spkr0, spkr1);
++
++	/* 3. Digital WCD codec @ 0x0c0f0000 (msm8916-wcd-digital-codec.c) */
++	aud_wcd_dig_va = ml_io_map(AUD_WCD_DIG_PA, 0x1000u);
++	if (!aud_wcd_dig_va) {
++		printf("UGG AUDIO: failed mapping digital WCD @ 0x%x\n", AUD_WCD_DIG_PA);
++		return false;
++	}
++	a_upd32(aud_wcd_dig_va, 0x000u, 0x01u, 0x00u); /* CLK_RX_RESET_CTL: clear RX1 reset */
++	a_upd32(aud_wcd_dig_va, 0x024u, 0x01u, 0x01u); /* CLK_MCLK_CTL: MCLK_EN */
++	a_upd32(aud_wcd_dig_va, 0x028u, 0x03u, 0x03u); /* CLK_PDM_CTL: PDM_CLK_SEL_FB | PDM_EN */
++	a_upd32(aud_wcd_dig_va, 0x0A4u, 0x01u, 0x01u); /* TOP_CTL: MCLK = 9.6 MHz */
++	a_upd32(aud_wcd_dig_va, 0x01Cu, 0x04u, 0x04u); /* CLK_OTHR_CTL: CDC_CONN */
++	a_upd32(aud_wcd_dig_va, 0x00Cu, 0x37u, 0x33u); /* CLK_RX_I2S_CTL: 16-bit | RX_I2S_CLK | 48kHz */
++	a_wr32(aud_wcd_dig_va, 0x180u, 0x03u);         /* CONN_RX1_B1_CTL: RX1 MIX1 INP1 = RX1 */
++	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, 0x00u); /* RX1_B6_CTL: unmute */
++	int vdb = aud_vol_db;
++	bool init_mute = (vdb <= -84);
++	if (vdb < -84) vdb = -84;
++	if (vdb > 12) vdb = 12;
++	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, init_mute ? 0x01u : 0x00u);
++	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* RX1_VOL_CTL_B2_CTL */
++	a_upd32(aud_wcd_dig_va, 0x020u, 0x01u, 0x01u); /* CLK_RX_B1_CTL: RX1 INT enable */
++	aud_sleep_ms(12);
++	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* latch digital gain after POST_PMU */
++	printf("UGG AUDIO: dig WCD @ 0x%x ready (RST=0x%x MCLK=0x%x PDM=0x%x I2S=0x%x RX1=0x%x B6=0x%x CONN=0x%x VOL=%d dB)\n",
++	    AUD_WCD_DIG_PA, a_rd32(aud_wcd_dig_va, 0x000u), a_rd32(aud_wcd_dig_va, 0x024u),
++	    a_rd32(aud_wcd_dig_va, 0x028u), a_rd32(aud_wcd_dig_va, 0x00Cu),
++	    a_rd32(aud_wcd_dig_va, 0x020u), a_rd32(aud_wcd_dig_va, 0x054u),
++	    a_rd32(aud_wcd_dig_va, 0x180u), vdb);
++
++	/* 4. Analog WCD codec on PM8937 SPMI SID 1 (0xf000..0xf1ff, msm8916-wcd-analog.c) */
++	aud_spmi_apid_f0 = aud_spmi_find_apid(1u, 0xf0u);
++	aud_spmi_apid_f1 = aud_spmi_find_apid(1u, 0xf1u);
++	printf("UGG AUDIO: SPMI SID1 APIDs f0=%d f1=%d\n", aud_spmi_apid_f0, aud_spmi_apid_f1);
++	if (aud_spmi_apid_f0 < 0 || aud_spmi_apid_f1 < 0) {
++		printf("UGG AUDIO: PM8937 analog codec SPMI APIDs missing!\n");
++		return false;
++	}
++	uint8_t pmic_rev = 0, cdc_ver = 0;
++	if (!aud_spmi_read8(0xf000u, &pmic_rev) || !aud_spmi_read8(0xf005u, &cdc_ver)) {
++		printf("UGG AUDIO: SPMI read rev/ver failed\n");
++		return false;
++	}
++	printf("UGG AUDIO: PM8937 WCD analog rev=%u subtype=%u\n", pmic_rev, cdc_ver);
++
++	static const struct { uint16_t reg; uint8_t val; } wcd_init[] = {
++		{ 0xf0DBu, 0x01u }, /* CDC_D_PERPH_RESET_CTL4 */
++		{ 0xf1DBu, 0x01u }, /* CDC_A_PERPH_RESET_CTL4 */
++		{ 0xf191u, 0xD1u }, /* CDC_A_RX_COM_OCP_CTL */
++		{ 0xf192u, 0xFFu }, /* CDC_A_RX_COM_OCP_COUNT */
++		{ 0xf0D0u, 0xA5u }, /* CDC_D_SEC_ACCESS */
++		{ 0xf0DAu, 0x0Fu }, /* CDC_D_PERPH_RESET_CTL3 */
++		{ 0xf165u, 0x4Fu }, /* CDC_A_TX_1_2_OPAMP_BIAS */
++		{ 0xf183u, 0x28u }, /* CDC_A_NCP_FBCTRL */
++		{ 0xf1B2u, 0x69u }, /* CDC_A_SPKR_DRV_CTL */
++		{ 0xf1B7u, 0x01u }, /* CDC_A_SPKR_DRV_DBG */
++		{ 0xf1C3u, 0x5Fu }, /* CDC_A_BOOST_EN_CTL */
++		{ 0xf1C4u, 0x88u }, /* CDC_A_SLOPE_COMP_IP_ZERO */
++		{ 0xf1D0u, 0xA5u }, /* CDC_A_SEC_ACCESS */
++		{ 0xf1DAu, 0x0Fu }, /* CDC_A_PERPH_RESET_CTL3 */
++		{ 0xf1C0u, 0x82u }, /* CDC_A_CURRENT_LIMIT */
++		{ 0xf1B0u, 0x03u }, /* CDC_A_SPKR_DAC_CTL */
++		{ 0xf1B4u, 0xE1u }, /* CDC_A_SPKR_OCP_CTL */
++		{ 0xf146u, 0x30u }, /* CDC_A_MASTER_BIAS_CTL */
++	};
++	for (unsigned i = 0; i < sizeof(wcd_init) / sizeof(wcd_init[0]); i++) {
++		if (!aud_spmi_write8(wcd_init[i].reg, wcd_init[i].val)) {
++			printf("UGG AUDIO: SPMI write 0x%04x failed\n", wcd_init[i].reg);
++			return false;
++		}
++	}
++
++	/* Remove digital SW reset, enable clocks & PDM RX1 -> HPHL DAC -> HPHL PA */
++	(void)aud_spmi_upd8(0xf046u, 0x80u, 0x80u); /* CDC_D_CDC_RST_CTL: remove reset */
++	(void)aud_spmi_upd8(0xf048u, 0x0Cu, 0x0Cu); /* TOP_CLK_CTL: A_MCLK | A_MCLK2 */
++	(void)aud_spmi_upd8(0xf04Au, 0xC1u, 0xC1u); /* DIG_CLK_CTL: RXD_PDM | NCP | RXD1 */
++	(void)aud_spmi_upd8(0xf049u, 0x02u, 0x02u); /* ANA_CLK_CTL: EAR_HPHL_CLK */
++	(void)aud_spmi_upd8(0xf052u, 0x01u, 0x01u); /* CONN_HPHR_DAC_CTL: RDAC2 MUX = RX2 */
++
++	(void)aud_spmi_upd8(0xf193u, 0x81u, 0x81u); /* RX_COM_BIAS_DAC: RX_BIAS | DAC_REF */
++	(void)aud_spmi_upd8(0xf180u, 0x01u, 0x01u); /* NCP_EN: charge pump ON */
++	(void)aud_spmi_upd8(0xf19Bu, 0x0Au, 0x08u); /* RX_HPH_L_PA_DAC_CTL: DAC ON, DATA_RESET=0 */
++	if (pmic_rev == 0 && cdc_ver >= 3) {
++		(void)aud_spmi_upd8(0xf196u, 0xF0u, 0x20u); /* RX_HPH_BIAS_CNP */
++	}
++	(void)aud_spmi_upd8(0xf197u, 0x20u, 0x20u); /* RX_HPH_CNP_EN: HPHL PA ON */
++	aud_sleep_ms(10);
++	(void)aud_spmi_upd8(0xf19Au, 0x04u, 0x04u); /* RX_HPH_L_TEST: unmute / POST_PMU */
++	aud_sleep_ms(5);
++
++	/* 5. Enable External Speaker Amp (TLMM GPIO 1 = HIGH)! */
++	aud_tlmm_set_out(1u, 1, (3u << 6) | (1u << 9) | 3u);
++	aud_sleep_ms(5);
++
++	uint8_t r_rst = 0, r_top = 0, r_ana = 0, r_clk = 0, r_mux = 0;
++	uint8_t r_bias = 0, r_ncp = 0, r_cnp = 0, r_tst = 0, r_dac = 0;
++	(void)aud_spmi_read8(0xf046u, &r_rst);
++	(void)aud_spmi_read8(0xf048u, &r_top);
++	(void)aud_spmi_read8(0xf049u, &r_ana);
++	(void)aud_spmi_read8(0xf04Au, &r_clk);
++	(void)aud_spmi_read8(0xf052u, &r_mux);
++	(void)aud_spmi_read8(0xf180u, &r_ncp);
++	(void)aud_spmi_read8(0xf193u, &r_bias);
++	(void)aud_spmi_read8(0xf197u, &r_cnp);
++	(void)aud_spmi_read8(0xf19Au, &r_tst);
++	(void)aud_spmi_read8(0xf19Bu, &r_dac);
++	printf("UGG AUDIO: analog WCD ON (rst=0x%02x top=0x%02x ana=0x%02x dig=0x%02x mux=0x%02x bias=0x%02x ncp=0x%02x dac=0x%02x cnp=0x%02x tst=0x%02x)\n",
++	    r_rst, r_top, r_ana, r_clk, r_mux, r_bias, r_ncp, r_dac, r_cnp, r_tst);
++
++	uint32_t g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i;
++	aud_tlmm_read(1u,  &g1c,  &g1i);
++	aud_tlmm_read(16u, &g16c, &g16i);
++	aud_tlmm_read(25u, &g25c, &g25i);
++	aud_tlmm_read(69u, &g69c, &g69i);
++	aud_tlmm_read(73u, &g73c, &g73i);
++	printf("UGG AUDIO: TLMM GPIO1=(0x%x,io=0x%x) GPIO16=(0x%x,io=0x%x) GPIO25=(0x%x,io=0x%x) GPIO69=(0x%x,0x%x) GPIO73=(0x%x,0x%x)\n",
++	    g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i);
++	return true;
++}
++
++/* ---- Q6AFE Start + Q6ADM Open/Route + Q6ASM Open/Map/Run ---- */
++static bool
++aud_q6dsp_stream_start(void)
++{
++	uint32_t st = 0, rlen = 0;
++	uint8_t rsp[64];
++
++	/* 1. Q6AFE: configure PRIMARY_MI2S_RX (48kHz, 16-bit, stereo, SD0, internal WS) */
++	struct {
++		struct aud_afe_port_set_param_v2 h;
++		struct aud_afe_i2s_cfg i2s;
++	} __attribute__((packed)) afe_cfg;
++	bzero(&afe_cfg, sizeof(afe_cfg));
++	afe_cfg.h.port_id = AFE_PORT_ID_PRIMARY_MI2S_RX;
++	afe_cfg.h.payload_size = 12u + sizeof(afe_cfg.i2s);
++	afe_cfg.h.module_id = AFE_MODULE_AUDIO_DEV_IFACE;
++	afe_cfg.h.param_id = AFE_PARAM_ID_I2S_CONFIG;
++	afe_cfg.h.param_size = sizeof(afe_cfg.i2s);
++	afe_cfg.i2s.minor = 1u;
++	afe_cfg.i2s.bit_width = 16u;
++	afe_cfg.i2s.channel_mode = 1u; /* AFE_PORT_I2S_SD0 */
++	afe_cfg.i2s.mono_stereo = 1u;  /* STEREO */
++	afe_cfg.i2s.ws_src = 1u;       /* INTERNAL */
++	afe_cfg.i2s.sample_rate = AUD_SAMPLE_RATE;
++	afe_cfg.i2s.data_format = 0u;  /* LINEAR PCM */
++	int err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 16u, AFE_PORT_CMD_SET_PARAM_V2,
++	    &afe_cfg, sizeof(afe_cfg), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6AFE I2S cfg err=%d st=0x%x\n", err, st);
++	if (err != 0) return false;
++
++	/* 2. Q6AFE: start PRIMARY_MI2S_RX */
++	struct aud_afe_dev_start start = { AFE_PORT_ID_PRIMARY_MI2S_RX, 0u };
++	err = aud_apr_rpc(APR_SVC_AFE, 0, 0, 16u, AFE_PORT_CMD_DEVICE_START,
++	    &start, sizeof(start), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6AFE START(0x1000) err=%d st=0x%x\n", err, st);
++	if (err != 0) return false;
++
++	/* 3. Q6ADM: open COPP on PRIMARY_MI2S_RX */
++	struct aud_adm_open_v5 adm_open;
++	bzero(&adm_open, sizeof(adm_open));
++	adm_open.flags = 0u;
++	adm_open.mode_of_op = ADM_PATH_PLAYBACK;
++	adm_open.ep1 = AFE_PORT_ID_PRIMARY_MI2S_RX;
++	adm_open.topology_id = ADM_NULL_COPP_TOPOLOGY;
++	adm_open.num_channels = AUD_CHANNELS;
++	adm_open.bit_width = 16u;
++	adm_open.sample_rate = AUD_SAMPLE_RATE;
++	adm_open.ch_map[0] = 1u; /* FL */
++	adm_open.ch_map[1] = 2u; /* FR */
++	err = aud_apr_rpc(APR_SVC_ADM, AFE_PORT_ID_PRIMARY_MI2S_RX,
++	    AFE_PORT_ID_PRIMARY_MI2S_RX, (16u << 16), ADM_CMD_DEVICE_OPEN_V5,
++	    &adm_open, sizeof(adm_open), ADM_CMDRSP_DEVICE_OPEN_V5,
++	    rsp, sizeof(rsp), &rlen, &st, 1500);
++	if (err != 0 || rlen < sizeof(struct aud_adm_open_rsp_v5)) {
++		printf("UGG AUDIO: Q6ADM OPEN failed err=%d st=0x%x rlen=%u\n", err, st, rlen);
++		return false;
++	}
++	struct aud_adm_open_rsp_v5 arsp;
++	memcpy(&arsp, rsp, sizeof(arsp));
++	aud_copp_id = arsp.copp_id;
++	printf("UGG AUDIO: Q6ADM OPEN ok status=0x%x copp_id=%u\n", arsp.status, aud_copp_id);
++	if (arsp.status != 0 || aud_copp_id == 0xffu) return false;
++
++	/* 4. Allocate contiguous 16 KiB DMA buffer (< 4 GiB) & map into Q6ASM */
++	if (kmem_alloc_contig(kernel_map, &aud_dma_va, AUD_DMA_BUF_BYTES, 0xfffu, 0, 0,
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("UGG AUDIO: DMA PCM ring alloc failed\n");
++		return false;
++	}
++	aud_dma_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)aud_dma_va));
++	if (aud_dma_pa == 0 || aud_dma_pa >= 0x100000000ull) {
++		printf("UGG AUDIO: invalid DMA PA 0x%llx\n", (unsigned long long)aud_dma_pa);
++		return false;
++	}
++	sweet_dcache_flush(aud_dma_va, AUD_DMA_BUF_BYTES);
++
++	struct aud_asm_map_regions mreg;
++	bzero(&mreg, sizeof(mreg));
++	mreg.mem_pool_id = ADSP_MEMORY_MAP_SHMEM8_4K_POOL;
++	mreg.num_regions = 1u;
++	mreg.property_flag = 0u;
++	mreg.shm_addr_lsw = (uint32_t)aud_dma_pa;
++	mreg.shm_addr_msw = 0u;
++	mreg.mem_size_bytes = AUD_DMA_BUF_BYTES;
++	err = aud_apr_rpc(APR_SVC_ASM, 0, 0, (1u << 8) | 0u,
++	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &mreg, sizeof(mreg),
++	    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, rsp, sizeof(rsp), &rlen, &st, 2000);
++	if (err != 0 || rlen < 4u) {
++		printf("UGG AUDIO: Q6ASM MAP_REGIONS failed err=%d st=0x%x rlen=%u\n", err, st, rlen);
++		return false;
++	}
++	aud_mem_map_handle = le32(rsp);
++	printf("UGG AUDIO: Q6ASM MAP_REGIONS pa=0x%llx sz=%u handle=0x%x\n",
++	    (unsigned long long)aud_dma_pa, AUD_DMA_BUF_BYTES, aud_mem_map_handle);
++
++	/* 5. Q6ASM: open write stream (session=1, stream=1 -> port=0x0101) */
++	uint16_t asm_port = (1u << 8) | 1u;
++	struct aud_asm_open_write_v3 aw;
++	bzero(&aw, sizeof(aw));
++	aw.mode_flags = 0u;
++	aw.sink_ep = 0u; /* MATRIX */
++	aw.bits_per_sample = 16u;
++	aw.postproc_topo = ASM_NULL_POPP_TOPOLOGY;
++	aw.dec_fmt_id = ASM_MEDIA_FMT_MULTI_CH_PCM_V2;
++	err = aud_apr_rpc(APR_SVC_ASM, asm_port, asm_port, 1u,
++	    ASM_STREAM_CMD_OPEN_WRITE_V3, &aw, sizeof(aw), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6ASM OPEN_WRITE_V3 err=%d st=0x%x\n", err, st);
++	if (err != 0) return false;
++
++	/* 6. Q6ADM: route ASM session 1 -> COPP */
++	struct aud_adm_matrix_map_v5 rmap;
++	bzero(&rmap, sizeof(rmap));
++	rmap.matrix_id = ADM_MATRIX_ID_AUDIO_RX;
++	rmap.num_sessions = 1u;
++	rmap.session_id = 1u;
++	rmap.num_copps = 1u;
++	rmap.copp_id = aud_copp_id;
++	err = aud_apr_rpc(APR_SVC_ADM, 0, 0, 0u, ADM_CMD_MATRIX_MAP_ROUTINGS_V5,
++	    &rmap, sizeof(rmap), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6ADM MATRIX_MAP(sess=1 -> copp=%u) err=%d st=0x%x\n",
++	    aud_copp_id, err, st);
++	if (err != 0) return false;
++
++	/* 7. Q6ASM: set PCM media format (48 kHz, 16-bit signed stereo) */
++	struct aud_asm_pcm_fmt_v2 fmt;
++	bzero(&fmt, sizeof(fmt));
++	fmt.fmt_blk_size = sizeof(fmt) - sizeof(fmt.fmt_blk_size);
++	fmt.num_channels = AUD_CHANNELS;
++	fmt.bits_per_sample = 16u;
++	fmt.sample_rate = AUD_SAMPLE_RATE;
++	fmt.is_signed = 1u;
++	fmt.ch_map[0] = 1u; /* FL */
++	fmt.ch_map[1] = 2u; /* FR */
++	err = aud_apr_rpc(APR_SVC_ASM, asm_port, asm_port, 1u,
++	    ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &fmt, sizeof(fmt), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6ASM MEDIA_FMT(48kHz/16b/2ch) err=%d st=0x%x\n", err, st);
++	if (err != 0) return false;
++
++	/* 8. Q6ASM: start playback session (RUN_V2) */
++	struct aud_asm_run_v2 run = { 0u, 0u, 0u };
++	err = aud_apr_rpc(APR_SVC_ASM, asm_port, asm_port, 1u,
++	    ASM_SESSION_CMD_RUN_V2, &run, sizeof(run), 0, NULL, 0, NULL, &st, 1500);
++	printf("UGG AUDIO: Q6ASM RUN_V2 err=%d st=0x%x\n", err, st);
++	return err == 0;
++}
++
++/* ---- Integer quarter-wave sine LUT (64 entries, peak=8192 = -12 dBFS, zero FP!) ---- */
++static const int16_t aud_sin_q[65] = {
++	    0,   201,   402,   603,   803,  1003,  1202,  1401,
++	 1598,  1795,  1990,  2185,  2378,  2570,  2760,  2948,
++	 3135,  3320,  3503,  3683,  3862,  4038,  4212,  4383,
++	 4551,  4717,  4880,  5040,  5197,  5351,  5501,  5649,
++	 5793,  5933,  6070,  6203,  6333,  6458,  6580,  6698,
++	 6811,  6921,  7027,  7128,  7225,  7317,  7405,  7489,
++	 7568,  7643,  7713,  7779,  7839,  7895,  7946,  7993,
++	 8035,  8071,  8103,  8130,  8153,  8170,  8182,  8190,
++	 8192
++};
++
++static inline int16_t
++aud_sin_lut(uint32_t phase24)
++{
++	/* phase24: [0..0xffffff] -> [0..255] */
++	uint32_t idx = (phase24 >> 16) & 0xffu;
++	uint32_t q = idx >> 6;
++	uint32_t p = idx & 63u;
++	int16_t v;
++	switch (q) {
++	case 0: v = aud_sin_q[p]; break;
++	case 1: v = aud_sin_q[64u - p]; break;
++	case 2: v = (int16_t)-aud_sin_q[p]; break;
++	default: v = (int16_t)-aud_sin_q[64u - p]; break;
++	}
++	return v;
++}
++
++static uint32_t aud_chime_pos;
++static uint32_t aud_phase1, aud_phase2, aud_phase3;
++static bool aud_chime_logged;
++
++/* Fill one 1024-frame stereo period from either boot chime or software PCM ring */
++static void
++aud_fill_period(uint32_t pidx)
++{
++	int16_t *dst = (int16_t *)(aud_dma_va + pidx * AUD_PERIOD_BYTES);
++	const uint32_t chime_total = AUD_SAMPLE_RATE * 2u; /* 2.0 seconds */
++
++	if (aud_tone_enable && aud_chime_pos < chime_total) {
++		/* Phase increments: freq * 16777216 / 48000 */
++		const uint32_t inc_c5 = 182909u; /* 523.25 Hz */
++		const uint32_t inc_e5 = 230428u; /* 659.25 Hz */
++		const uint32_t inc_g5 = 274027u; /* 783.99 Hz */
++
++		for (uint32_t i = 0; i < AUD_PERIOD_FRAMES; i++) {
++			int32_t s = 0;
++			if (aud_chime_pos < chime_total) {
++				uint32_t t = aud_chime_pos;
++				/* Pleasant 3-note chime + warm C-major triad tail */
++				if (t < 16800u) {             /* 0.00..0.35s: C5 */
++					s = aud_sin_lut(aud_phase1);
++					aud_phase1 += inc_c5;
++				} else if (t < 33600u) {      /* 0.35..0.70s: E5 */
++					s = aud_sin_lut(aud_phase2);
++					aud_phase2 += inc_e5;
++				} else if (t < 52800u) {      /* 0.70..1.10s: G5 */
++					s = aud_sin_lut(aud_phase3);
++					aud_phase3 += inc_g5;
++				} else {                      /* 1.10..2.00s: C5+E5+G5 fade */
++					int32_t c = aud_sin_lut(aud_phase1);
++					int32_t e = aud_sin_lut(aud_phase2);
++					int32_t g = aud_sin_lut(aud_phase3);
++					aud_phase1 += inc_c5;
++					aud_phase2 += inc_e5;
++					aud_phase3 += inc_g5;
++					uint32_t rem = chime_total - t;
++					s = ((c + e + g) / 3) * (int32_t)rem / (int32_t)(chime_total - 52800u);
++				}
++				aud_chime_pos++;
++			}
++			s *= 2; /* -6 dBFS peak (clear & loud without clipping) */
++			dst[2u * i + 0u] = (int16_t)s;
++			dst[2u * i + 1u] = (int16_t)s;
++		}
++		if (aud_chime_pos >= chime_total && !aud_chime_logged) {
++			aud_chime_logged = true;
++			printf("UGG AUDIO: startup chime finished (%u frames, write_done=%u)\n",
++			    aud_chime_pos, aud_write_done_cnt);
++			santoni_log_flush_now();
++		}
++	} else {
++		/* Drain software PCM ring buffer (downmix stereo L+R -> mono on both ch for HPHL speaker) */
++		uint32_t rd = __atomic_load_n(&aud_ring_rd, __ATOMIC_RELAXED);
++		uint32_t wr = __atomic_load_n(&aud_ring_wr, __ATOMIC_ACQUIRE);
++		if (__atomic_exchange_n(&aud_drain_req, false, __ATOMIC_ACQ_REL)) {
++			rd = wr;
++			__atomic_store_n(&aud_ring_rd, rd, __ATOMIC_RELEASE);
++		}
++		uint32_t avail = wr - rd;
++		if (avail > AUD_RING_FRAMES) avail = AUD_RING_FRAMES;
++		uint32_t take = (avail < AUD_PERIOD_FRAMES) ? avail : AUD_PERIOD_FRAMES;
++
++		for (uint32_t i = 0; i < take; i++) {
++			uint32_t slot = (rd + i) & AUD_RING_MASK;
++			int32_t l = aud_ring_buf[2u * slot + 0u];
++			int32_t r = aud_ring_buf[2u * slot + 1u];
++			int16_t mono = (int16_t)((l + r) >> 1);
++			dst[2u * i + 0u] = mono;
++			dst[2u * i + 1u] = mono;
++		}
++		if (take < AUD_PERIOD_FRAMES) {
++			bzero(dst + 2u * take, (AUD_PERIOD_FRAMES - take) * AUD_BYTES_PER_FRAME);
++		}
++		if (take > 0) {
++			__atomic_store_n(&aud_ring_rd, rd + take, __ATOMIC_RELEASE);
++		}
++	}
++
++	sweet_dcache_clean(aud_dma_va + pidx * AUD_PERIOD_BYTES, AUD_PERIOD_BYTES);
++}
++
++static bool
++aud_q6asm_submit_period(uint32_t pidx)
++{
++	struct {
++		struct aud_apr_hdr hdr;
++		struct aud_asm_write_v2 w;
++	} __attribute__((packed)) pkt;
++	uint16_t asm_port = (1u << 8) | 1u;
++	uint64_t pa = aud_dma_pa + (uint64_t)pidx * AUD_PERIOD_BYTES;
++
++	bzero(&pkt, sizeof(pkt));
++	pkt.hdr.hdr_field   = APR_SEQ_CMD_HDR_FIELD;
++	pkt.hdr.pkt_size    = sizeof(pkt);
++	pkt.hdr.src_svc     = APR_SVC_ASM;
++	pkt.hdr.src_domain  = APR_DOMAIN_APPS;
++	pkt.hdr.src_port    = asm_port;
++	pkt.hdr.dest_svc    = APR_SVC_ASM;
++	pkt.hdr.dest_domain = APR_DOMAIN_ADSP;
++	pkt.hdr.dest_port   = asm_port;
++	pkt.hdr.token       = pidx | (AUD_PERIOD_BYTES << 16);
++	pkt.hdr.opcode      = ASM_DATA_CMD_WRITE_V2;
++
++	pkt.w.buf_addr_lsw   = (uint32_t)pa;
++	pkt.w.buf_addr_msw   = 0u;
++	pkt.w.mem_map_handle = aud_mem_map_handle;
++	pkt.w.buf_size       = AUD_PERIOD_BYTES;
++	pkt.w.seq_id         = pidx;
++	pkt.w.ts_lsw         = 0u;
++	pkt.w.ts_msw         = 0u;
++	pkt.w.flags          = 0u;
++
++	return aud_smd_send_pkt(&pkt, sizeof(pkt));
++}
++
++/* ---- /dev/uggaudio Character Device (CoreAudio UggAudio.driver sink) ---- */
++static void ugg_audio_publish_cdev(void);
++
++static int
++aud_cdev_open(dev_t dev, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	if (!aud_cdev_open_logged) {
++		aud_cdev_open_logged = true;
++		printf("UGG AUDIO: /dev/uggaudio opened by userspace (ready=%u)\n",
++		    aud_ready ? 1u : 0u);
++	}
++	return 0;
++}
++
++static int
++aud_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++aud_cdev_write(dev_t dev, struct uio *uio, int ioflag __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	if (!aud_cdev_write_logged && uio_resid(uio) > 0) {
++		aud_cdev_write_logged = true;
++		printf("UGG AUDIO: /dev/uggaudio first PCM write (%lld B, ready=%u)\n",
++		    (long long)uio_resid(uio), aud_ready ? 1u : 0u);
++	}
++	int16_t tmp[512]; /* 256 stereo frames = 1024 B on stack */
++	while (uio_resid(uio) >= (user_ssize_t)AUD_BYTES_PER_FRAME) {
++		user_ssize_t rem = uio_resid(uio);
++		uint32_t chunk_bytes = (rem > (user_ssize_t)sizeof(tmp))
++		    ? (uint32_t)sizeof(tmp) : (uint32_t)rem;
++		chunk_bytes &= ~(AUD_BYTES_PER_FRAME - 1u);
++		if (chunk_bytes == 0) break;
++		int err = uiomove((caddr_t)tmp, (int)chunk_bytes, uio);
++		if (err != 0) {
++			return err;
++		}
++		if (__atomic_load_n(&aud_ready, __ATOMIC_ACQUIRE)) {
++			lck_mtx_lock(&aud_write_mtx);
++			(void)ugg_audio_write_pcm(tmp, chunk_bytes / AUD_BYTES_PER_FRAME);
++			lck_mtx_unlock(&aud_write_mtx);
++		}
++	}
++	/* Discard any trailing sub-frame bytes cleanly */
++	if (uio_resid(uio) > 0 && uio_resid(uio) < (user_ssize_t)AUD_BYTES_PER_FRAME) {
++		(void)uiomove((caddr_t)tmp, (int)uio_resid(uio), uio);
++	}
++	return 0;
++}
++
++static int
++aud_cdev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag __unused, struct proc *p __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	switch (cmd) {
++	case UGGAUD_IOC_SET_VOL: {
++		if (!data) return EINVAL;
++		int32_t db = *(const int32_t *)(const void *)data;
++		if (db < -128) db = -128;
++		if (db > 12) db = 12;
++		ugg_audio_set_volume((int8_t)db);
++		return 0;
++	}
++	case UGGAUD_IOC_GET_INFO: {
++		if (!data) return EINVAL;
++		struct ugg_audio_info info;
++		bzero(&info, sizeof(info));
++		info.sample_rate = AUD_SAMPLE_RATE;
++		info.channels = AUD_CHANNELS;
++		info.bits = 16u;
++		info.ready = __atomic_load_n(&aud_ready, __ATOMIC_ACQUIRE) ? 1u : 0u;
++		info.hw_frames = __atomic_load_n(&aud_hw_frames, __ATOMIC_ACQUIRE);
++		info.vol_db = aud_vol_db;
++		memcpy(data, &info, sizeof(info));
++		return 0;
++	}
++	case UGGAUD_IOC_DRAIN:
++		__atomic_store_n(&aud_drain_req, true, __ATOMIC_RELEASE);
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw aud_cdevsw = {
++	.d_open       = aud_cdev_open,
++	.d_close      = aud_cdev_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = aud_cdev_write,
++	.d_ioctl      = aud_cdev_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0
++};
++
++static void
++ugg_audio_publish_cdev(void)
++{
++	if (aud_cdev_major >= 0) return;
++	int maj = cdevsw_add(-1, &aud_cdevsw);
++	if (maj < 0) {
++		printf("UGG AUDIO: cdevsw_add failed\n");
++		return;
++	}
++	aud_cdev_major = maj;
++	if (!devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, 0, 0666, "uggaudio")) {
++		printf("UGG AUDIO: devfs_make_node(/dev/uggaudio) failed\n");
++		return;
++	}
++	printf("UGG AUDIO: published /dev/uggaudio (major=%d, mode=0666)\n", maj);
++}
++
++/* ---- Main audio worker thread ---- */
++static void
++ugg_audio_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	aud_smem_va = ml_io_map(AUD_SMEM_PA, AUD_SMEM_SIZE);
++	aud_ipc_va = ml_io_map(AUD_APCS_IPC_PA, 0x1000u);
++
++	/* Wait for rootfs mount + let WCNSS initial boot settle cleanly */
++	for (unsigned sec = 0; sec < 45 && rootvnode == NULLVP; sec++) {
++		aud_sleep_ms(1000);
++	}
++	/* Publish /dev/uggaudio immediately so mediaserverd finds it on launch */
++	ugg_audio_publish_cdev();
++	aud_sleep_ms(6000);
++	printf("UGG AUDIO: starting ADSP + PM8937 WCD speaker bring-up (mode=%d tone=%d vol=%d dB)\n",
++	    aud_mode, aud_tone_enable, aud_vol_db);
++	santoni_log_flush_now();
++
++	if (!aud_boot_adsp_pas()) {
++		printf("UGG AUDIO: ADSP PAS boot failed\n");
++		santoni_log_flush_now();
++		return;
++	}
++	aud_sleep_ms(1500);
++
++	if (!aud_smd_open_apr()) {
++		santoni_log_flush_now();
++		return;
++	}
++
++	if (!aud_q6afe_set_clocks()) {
++		printf("UGG AUDIO: Q6AFE clock setup failed\n");
++		santoni_log_flush_now();
++		return;
++	}
++
++	if (!aud_hw_codec_init()) {
++		printf("UGG AUDIO: WCD codec init failed\n");
++		santoni_log_flush_now();
++		return;
++	}
++
++	if (!aud_q6dsp_stream_start()) {
++		printf("UGG AUDIO: Q6DSP stream start failed\n");
++		santoni_log_flush_now();
++		return;
++	}
++
++	/* Prime all 4 DMA periods and enter real-time PCM pump loop */
++	for (uint32_t i = 0; i < AUD_NUM_PERIODS; i++) {
++		aud_fill_period(i);
++		(void)aud_q6asm_submit_period(i);
++	}
++	__atomic_store_n(&aud_ready, true, __ATOMIC_RELEASE);
++	printf("UGG AUDIO: LIVE! 48kHz/16b PCM stream active on built-in speaker (tone=%d)\n",
++	    aud_tone_enable);
++	santoni_log_flush_now();
++
++	uint8_t rx[256];
++	uint32_t idle_ticks = 0;
++	for (;;) {
++		bool got_any = false;
++		for (int burst = 0; burst < 16; burst++) {
++			uint32_t r = aud_smd_try_recv_pkt(rx, sizeof(rx));
++			if (r < sizeof(struct aud_apr_hdr)) break;
++			got_any = true;
++			struct aud_apr_hdr rh;
++			memcpy(&rh, rx, sizeof(rh));
++			if (rh.opcode == ASM_DATA_EVENT_WRITE_DONE_V2) {
++				uint32_t pidx = rh.token & 0xffffu;
++				if (pidx < AUD_NUM_PERIODS) {
++					aud_write_done_cnt++;
++					__atomic_add_fetch(&aud_hw_frames, AUD_PERIOD_FRAMES, __ATOMIC_RELEASE);
++					aud_fill_period(pidx);
++					(void)aud_q6asm_submit_period(pidx);
++					if (aud_write_done_cnt == 1u || aud_write_done_cnt == 50u ||
++					    aud_write_done_cnt == 150u) {
++						printf("UGG AUDIO: DSP playback heartbeat periods=%u frames=%llu\n",
++						    aud_write_done_cnt, (unsigned long long)aud_hw_frames);
++					}
++				}
++			}
++		}
++		if (!got_any) {
++			aud_sleep_ms(2);
++			if (++idle_ticks == 1500u && aud_write_done_cnt == 0) {
++				printf("UGG AUDIO: WARNING no WRITE_DONE after 3s (apr rx h=%u t=%u)\n",
++				    a_rd32(aud_apr_ch.rxinfo, aud_apr_ch.head_off),
++				    a_rd32(aud_apr_ch.rxinfo, aud_apr_ch.tail_off));
++			}
++		} else {
++			idle_ticks = 0;
++		}
++	}
++}
++
++/* ---- Public Kernel Audio API (for Milestone 2 CoreAudio / IOKit bridge) ---- */
++bool
++ugg_audio_is_ready(void)
++{
++	return __atomic_load_n(&aud_ready, __ATOMIC_ACQUIRE);
++}
++
++uint32_t
++ugg_audio_write_pcm(const int16_t *stereo_frames, uint32_t nframes)
++{
++	if (!aud_ready || stereo_frames == NULL || nframes == 0) return 0;
++	uint32_t wr = __atomic_load_n(&aud_ring_wr, __ATOMIC_RELAXED);
++	uint32_t rd = __atomic_load_n(&aud_ring_rd, __ATOMIC_ACQUIRE);
++	uint32_t used = wr - rd;
++	if (used >= AUD_RING_FRAMES) return 0;
++	uint32_t space = AUD_RING_FRAMES - used;
++	uint32_t put = (nframes < space) ? nframes : space;
++
++	for (uint32_t i = 0; i < put; i++) {
++		uint32_t slot = (wr + i) & AUD_RING_MASK;
++		aud_ring_buf[2u * slot + 0u] = stereo_frames[2u * i + 0u];
++		aud_ring_buf[2u * slot + 1u] = stereo_frames[2u * i + 1u];
++	}
++	__atomic_store_n(&aud_ring_wr, wr + put, __ATOMIC_RELEASE);
++	return put;
++}
++
++void
++ugg_audio_set_volume(int8_t db)
++{
++	bool mute = (db <= -84);
++	int8_t clamped = db;
++	if (clamped < -84) clamped = -84;
++	if (clamped > 12) clamped = 12;
++	aud_vol_db = mute ? -128 : (int)clamped;
++	if (aud_wcd_dig_va != 0) {
++		a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, mute ? 0x01u : 0x00u);
++		a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)clamped);
++	}
++}
++
++uint64_t
++ugg_audio_get_hw_frames(void)
++{
++	return __atomic_load_n(&aud_hw_frames, __ATOMIC_ACQUIRE);
++}
++
++void
++ugg_audio_start(void)
++{
++	if (aud_started) return;
++	aud_started = true;
++	int mode = 0;
++	(void)PE_parse_boot_argn("uggaudio", &mode, sizeof(mode));
++	if (mode <= 0) return;
++	aud_mode = mode;
++	(void)PE_parse_boot_argn("uggaudio_tone", &aud_tone_enable, sizeof(aud_tone_enable));
++	int v = 0;
++	if (PE_parse_boot_argn("uggaudio_vol", &v, sizeof(v))) {
++		aud_vol_db = v;
++	}
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(ugg_audio_worker, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */

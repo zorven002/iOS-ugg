@@ -1,0 +1,24 @@
+Subject: [PATCH 0243] ugg/net: grant network, Skywalk, and time privileges in sweet_amfi
+
+Unblocks com.apple.WebKit.Networking, mDNSResponder, configd, timed,
+rapportd, and system daemons in sweet_sandbox_priv_grant() for
+PRIV_ADJTIME (1000), PRIV_NET_* (10000..10020), PRIV_NETINET_*
+(11000..11005), and PRIV_SKYWALK_* (12000..12015) so Skywalk flowswitch,
+NECP, DNS validation, NTP clock sync, and Safari networking work.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -329,7 +329,11 @@ static int sweet_priv_logged_count;
+ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+-	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO) {
++	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
++	    priv == PRIV_ADJTIME ||
++	    (priv >= 10000 && priv <= 10020) ||
++	    (priv >= 11000 && priv <= 11005) ||
++	    (priv >= 12000 && priv <= 12015)) {
+ 		return 0;
+ 	}
+ 	char name[20];

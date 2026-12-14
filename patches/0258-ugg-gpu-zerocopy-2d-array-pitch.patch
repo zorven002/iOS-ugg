@@ -1,0 +1,49 @@
+Subject: [PATCH] ugg: accept 2D linear imported IOSurface zero array_pitch in A505 raster/descriptors
+
+Mesa freedreno fd_resource_from_handle() leaves layout.layer_size == 0 for
+non-array 2D linear shared IOSurface imports, emitting RB_MRT_0_ARRAY_PITCH=0
+(and TEX_CONST_3 ARRAY_PITCH=0). Derive the single-slice byte span from
+pitch * (bottom + 1) / pitch * rows and keep full BO ownership bounds checks.
+diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
+index a9ddd9c..fa7a0bb 100644
+--- a/bsd/dev/santoni_gpu_descriptors.c
++++ b/bsd/dev/santoni_gpu_descriptors.c
+@@ -78,6 +78,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_texture_subset(const uint32_t *words,uint32_t count
+         ((type==0 || type==1) && depth!=1))return false;
+     uint64_t row_blocks=((uint64_t)width+bw-1u)/bw,rows=((uint64_t)height+bh-1u)/bh;
+     uint64_t min_pitch=row_blocks*bb;
++    if(!layer && (type==0u || type==1u) && depth==1u)layer=(uint64_t)pitch*rows;
+     if(pitch<min_pitch || (pitch&((64u<<align)-1)) || !layer || layer>UINT32_MAX ||
+         (uint64_t)pitch*rows>layer)return false;
+     uint64_t slices=(uint64_t)depth*(type==2u?6u:1u);
+@@ -120,6 +121,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_texture_subset_sorted(const uint32_t *words,uint32_
+         ((type==0 || type==1) && depth!=1))return false;
+     uint64_t row_blocks=((uint64_t)width+bw-1u)/bw,rows=((uint64_t)height+bh-1u)/bh;
+     uint64_t min_pitch=row_blocks*bb;
++    if(!layer && (type==0u || type==1u) && depth==1u)layer=(uint64_t)pitch*rows;
+     if(pitch<min_pitch || (pitch&((64u<<align)-1)) || !layer || layer>UINT32_MAX ||
+         (uint64_t)pitch*rows>layer)return false;
+     uint64_t slices=(uint64_t)depth*(type==2u?6u:1u);
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 2d9db0c..99f7400 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -135,12 +135,13 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe152,VALUE(c,RB_MRT_0_BUF_INFO),0x20);
+         uint32_t bpp=sgpu_raster_rb_fmt_bpp(VALUE(c,RB_MRT_0_BUF_INFO)&0xffu);
+         uint64_t pitch=(uint64_t)VALUE(c,RB_MRT_0_PITCH)<<6,layer=(uint64_t)VALUE(c,RB_MRT_0_ARRAY_PITCH)<<6;
+-        if(!bpp || !pitch || pitch>UINT32_MAX || !layer || layer>UINT32_MAX ||
+-            (VALUE(c,RB_MRT_0_BASE_LO)&63u) || (uint64_t)(right+1)*bpp>pitch || pitch*(bottom+1)>layer ||
+-            !sgpu_raster_owned(c,VALUE(c,RB_MRT_0_BASE_LO),layer,true,&c->target_handle))
+-            return sgpu_raster_fail(c,RASTER_TARGET,0xe155,VALUE(c,RB_MRT_0_BASE_LO),(uint32_t)layer);
++        uint64_t span=layer?layer:(pitch*(uint64_t)(bottom+1u));
++        if(!bpp || !pitch || pitch>UINT32_MAX || !span || span>UINT32_MAX ||
++            (VALUE(c,RB_MRT_0_BASE_LO)&63u) || (uint64_t)(right+1)*bpp>pitch || pitch*(bottom+1)>span ||
++            !sgpu_raster_owned(c,VALUE(c,RB_MRT_0_BASE_LO),span,true,&c->target_handle))
++            return sgpu_raster_fail(c,RASTER_TARGET,0xe155,VALUE(c,RB_MRT_0_BASE_LO),(uint32_t)span);
+         sgpu_raster_mark_written(c,c->target_handle);
+-        c->target_va=VALUE(c,RB_MRT_0_BASE_LO);c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)layer;
++        c->target_va=VALUE(c,RB_MRT_0_BASE_LO);c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)span;
+     } else {
+         c->target_handle=0;c->target_va=0;c->pitch=0;c->layer_bytes=0;
+     }

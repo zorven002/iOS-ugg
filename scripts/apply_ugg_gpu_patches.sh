@@ -3,7 +3,7 @@
 # before triggering GitHub Actions CI (kernel + userspace_only=gles builds).
 #
 # Usage:
-#   bash scripts/apply_ugg_gpu_patches.sh --repo /path/to/ios-santoni [--check | --revert] [--with-goodix] [--with-perf-net]
+#   bash scripts/apply_ugg_gpu_patches.sh --repo /path/to/ios-santoni [--check | --revert] [--with-goodix] [--with-perf-net] [--with-metal | --no-metal]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,6 +12,7 @@ REPO=""
 MODE="apply"
 WITH_GOODIX=0
 WITH_PERF_NET=1
+WITH_METAL=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,6 +22,8 @@ while [[ $# -gt 0 ]]; do
         --with-goodix)   WITH_GOODIX=1; shift ;;
         --gpu-only)      WITH_PERF_NET=0; shift ;;
         --with-perf-net) WITH_PERF_NET=1; shift ;;
+        --with-metal)    WITH_METAL=1; shift ;;
+        --no-metal)      WITH_METAL=0; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -43,6 +46,15 @@ P_EXTRA_KERNEL=(
     "$UGG_ROOT/patches/0236-ugg-emmc-50mhz-hs.patch"
     "$UGG_ROOT/patches/0237-ugg-chipidea-usb-ecm.patch"
     "$UGG_ROOT/patches/0238-ugg-wcnss-probe.patch"
+    "$UGG_ROOT/patches/0243-ugg-net-privs.patch"
+    "$UGG_ROOT/patches/0244-ugg-wifi-ioreg.patch"
+    "$UGG_ROOT/patches/0245-ugg-scale-native-panel.patch"
+)
+P_METAL_KERNEL=(
+    "$UGG_ROOT/patches/0256-ugg-gpu-multiclient-app-dyld.patch"
+    "$UGG_ROOT/patches/0257-ugg-gpu-a505-compute-admission.patch"
+    "$UGG_ROOT/patches/0258-ugg-gpu-zerocopy-2d-array-pitch.patch"
+    "$UGG_ROOT/patches/0259-ugg-gpu-zerocopy-dcache-coherency.patch"
 )
 
 case "$MODE" in
@@ -71,6 +83,11 @@ case "$MODE" in
         for p in "${P_EXTRA_KERNEL[@]}"; do
             test -s "$p" && echo "OK: $(basename "$p") present."
         done
+        if [[ "$WITH_METAL" -eq 1 ]]; then
+            for p in "${P_METAL_KERNEL[@]}"; do
+                test -s "$p" && echo "OK: $(basename "$p") present."
+            done
+        fi
         ;;
     apply)
         if [[ "$WITH_GOODIX" -eq 1 ]]; then
@@ -94,6 +111,12 @@ case "$MODE" in
                 git -C "$REPO" apply "$P_SHIM"
                 echo "Applied $(basename "$P_SHIM") to $REPO"
             fi
+        fi
+        if [[ "$WITH_METAL" -eq 1 ]]; then
+            for p in "${P_METAL_KERNEL[@]}"; do
+                cp -f "$p" "$REPO/xnu/patches/"
+                echo "Staged $(basename "$p") -> $REPO/xnu/patches/"
+            done
         fi
         if git -C "$REPO" apply --reverse --check "$P_USER_POOL" 2>/dev/null; then
             echo "0233+0240+0242 userspace/Mesa GPU stack already applied."
@@ -122,6 +145,9 @@ case "$MODE" in
         rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL_RASTER")"
         rm -f "$REPO/xnu/patches/$(basename "$P_KERNEL_POOL")"
         for p in "${P_EXTRA_KERNEL[@]}"; do
+            rm -f "$REPO/xnu/patches/$(basename "$p")"
+        done
+        for p in "${P_METAL_KERNEL[@]}"; do
             rm -f "$REPO/xnu/patches/$(basename "$p")"
         done
         if [[ "$WITH_GOODIX" -eq 1 ]]; then

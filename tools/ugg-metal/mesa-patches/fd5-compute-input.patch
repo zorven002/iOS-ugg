@@ -1,0 +1,59 @@
+ugg Metal (Adreno 505 / a5xx): compute state info + safe kernel-param upload.
+
+1. fd5_compute.c: implement fd5_get_compute_state_info() so libugg.air (air_metal.c)
+   can query the compiled A505 compute variant's real threadgroup limit
+   (threadsize_base=32 * max_waves=16 -> 512 single-wide, 1024 double-wide) and
+   private memory size, matching fd6_get_compute_state_info().
+2. ir3_const.h: guard emit_kernel_params() against info->input == NULL when a
+   MESA_SHADER_COMPUTE shader reserves IR3_CONST_ALLOC_KERNEL_PARAMS.
+
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_compute.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_compute.c
+@@ -169,11 +169,35 @@
+    }
+ }
+ 
++static void
++fd5_get_compute_state_info(struct pipe_context *pctx, void *cso,
++                           struct pipe_compute_state_object_info *info)
++{
++   static struct ir3_shader_key key; /* static is implicitly zeroed */
++   struct ir3_shader_state *hwcso = (struct ir3_shader_state *)cso;
++   struct ir3_shader_variant *v =
++      ir3_shader_variant(ir3_get_shader(hwcso), key, false, &pctx->debug);
++   struct fd_context *ctx = fd_context(pctx);
++   uint32_t threadsize_base = ctx->screen->info->threadsize_base;
++
++   info->max_threads = threadsize_base * ctx->screen->info->max_waves;
++   info->simd_sizes = threadsize_base;
++   info->preferred_simd_size = threadsize_base;
++
++   if (v && v->info.double_threadsize) {
++      info->max_threads *= 2;
++      info->simd_sizes |= (threadsize_base * 2);
++      info->preferred_simd_size *= 2;
++   }
++   info->private_memory = v ? v->pvtmem_size : 0;
++}
++
+ void
+ fd5_compute_init(struct pipe_context *pctx) disable_thread_safety_analysis
+ {
+    struct fd_context *ctx = fd_context(pctx);
+    ctx->launch_grid = fd5_launch_grid;
+    pctx->create_compute_state = ir3_shader_compute_state_create;
+    pctx->delete_compute_state = ir3_shader_state_delete;
++   pctx->get_compute_state_info = fd5_get_compute_state_info;
+ }
+--- a/src/gallium/drivers/freedreno/ir3/ir3_const.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+@@ -435,7 +435,8 @@
+    const struct ir3_const_state *const_state = ir3_const_state(v);
+    uint32_t offset =
+       const_state->allocs.consts[IR3_CONST_ALLOC_KERNEL_PARAMS].offset_vec4;
+-   if (ir3_const_can_upload(&const_state->allocs, IR3_CONST_ALLOC_KERNEL_PARAMS,
++   if (info->input &&
++       ir3_const_can_upload(&const_state->allocs, IR3_CONST_ALLOC_KERNEL_PARAMS,
+                             v->constlen)) {
+       ring_wfi(ctx->batch, ring);
+       emit_const_user(ring, v, offset * 4,

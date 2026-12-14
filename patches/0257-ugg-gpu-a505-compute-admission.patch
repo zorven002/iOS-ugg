@@ -1,0 +1,596 @@
+Subject: [PATCH] ugg: Adreno 505 compute PM4/register/state admission for Metal
+
+Opt-in via boot-arg `santonigpu_metal=1` (off by default; raster-only boots keep
+compute disabled):
+- Admits CP_EXEC_CS (0x33) and CP_EXEC_CS_INDIRECT (0x41) with bounded grid dims
+  and owned indirect buffer validation.
+- Admits CP_LOAD_STATE4 for SB4_CS_TEX (5), SB4_CS_SHADER (13), and SB4_CS_SSBO (15)
+  (validating ST4_UBO 64-bit BO addresses against client-owned ranges and marking
+  RW targets written for cache invalidation).
+- Adds A505 compute registers (SP_CS_*, HLSQ_CS_*, TPL1_CS_TEX_COUNT) to
+  raster_rules[] in sorted order and advertises SGPU_GRAPHICS_CAP_COMPUTE.
+diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
+--- a/bsd/dev/santoni_gpu_pm4.c
++++ b/bsd/dev/santoni_gpu_pm4.c
+@@ -10,7 +10,7 @@
+     const struct sgpu_graphics_snapshot *snapshots;
+     const struct sgpu_graphics_range *ranges;
+     uint32_t ns,nr,words,nodes,depth,states;
+-    uint32_t shader_units[2],constant_end[2];
++    uint32_t shader_units[3],constant_end[3];
+     uint32_t code_count,data_count;
+     struct { uint32_t va,bytes; } code[SGPU_PM4_STATE_SPANS],data[SGPU_PM4_STATE_SPANS];
+     uint32_t active_code[SGPU_PM4_DEPTH];
+@@ -152,30 +152,46 @@
+     struct sgpu_pm4_state state={.block=(p[0]>>18)&15,.type=p[1]&3,
+         .destination=p[0]&0x3fff,.units=p[0]>>22};
+     uint32_t source=(p[0]>>16)&3;
+-    bool texture=state.block==0 || state.block==4;
++    bool cs_tex=w->policy->compute && state.block==5;
++    bool cs_ssbo=w->policy->compute && state.block==15;
++    bool cs_shader=w->policy->compute && state.block==13;
++    bool texture=state.block==0 || state.block==4 || cs_tex;
+     if(texture) {
+-        /* Mesa fd5_emit.c emit_textures: direct VS/FS sampler4 or texture12
+-         * words/unit. Full descriptor/owned-span policy is mandatory below. */
+-        if(source || state.destination || !state.units || state.units>16 || state.type>1 ||
++        /* Mesa fd5_emit.c / fd5_image.c: direct VS/FS/CS sampler(4) or texture(12)
++         * words/unit. CS image tex slots may use nonzero DST_OFF < 16. */
++        if(source || (!cs_tex && state.destination) || !state.units || state.destination>=16 ||
++            state.units>16-state.destination || state.type>1 ||
+             p[1]!=state.type || n!=3+state.units*(state.type?12u:4u))return false;
+         state.bytes=state.units*(state.type?48u:16u);
++    } else if (cs_ssbo) {
++        /* Mesa fd5_image.c / fd5_emit.c: SB4_CS_SSBO direct ST4_CONSTANTS(1) or ST4_UBO(2),
++         * 2 dwords (8 bytes) per unit; ST4_UBO payload holds a 64-bit BO GPU VA. */
++        if (source || state.destination>=32 || !state.units || state.units>32-state.destination ||
++            (state.type!=1 && state.type!=2) || p[1]!=state.type || n!=3+state.units*2u)return false;
++        state.bytes=state.units*8u;
++        if (state.type==2) {
++            for (uint32_t u=0;u<state.units;u++) {
++                uint64_t va=(uint64_t)p[3+u*2u]|((uint64_t)p[4+u*2u]<<32);
++                if (va && !sgpu_pm4_data_aligned(w,va,4u,false,4u)) return false;
++            }
++        }
+     } else {
+-        if ((state.block!=8 && state.block!=12) || state.type>1 || !state.units)return false;
+-        uint32_t stage=state.block==12;
++        if ((state.block!=8 && state.block!=12 && !cs_shader) || state.type>1 || !state.units)return false;
++        uint32_t stage=cs_shader?2u:(state.block==12?1u:0u);
+         if (state.type) {
+             if (state.destination>512 || state.units>512-state.destination)return false;
+             uint32_t end=state.destination+state.units;
+             if (end>w->constant_end[stage])w->constant_end[stage]=end;
+-            if (w->constant_end[0]+w->constant_end[1]>512)return false;
++            if (stage<2u && w->constant_end[0]+w->constant_end[1]>512)return false;
+         } else {
+             if (state.destination || state.units>64)return false;
+             w->shader_units[stage]=state.units;
+-            if (w->shader_units[0]+w->shader_units[1]>64)return false;
++            if (stage<2u && w->shader_units[0]+w->shader_units[1]>64)return false;
+         }
+         state.bytes=state.units*(state.type?16u:128u);
+     }
+     if (!source) {
+-        if ((!texture && state.type!=1) || p[1]!=state.type || n!=3+state.bytes/4)return false;
++        if ((!texture && !cs_ssbo && state.type!=1) || p[1]!=state.type || n!=3+state.bytes/4)return false;
+         state.words=p+3;
+         state.available_bytes=state.bytes;
+         for (uint32_t i=0;i<w->ns;i++) {
+@@ -201,10 +217,11 @@
+         if (r->kind==SG_PM4_SHADER64) {
+             /* A505 word indices from a5xx.xml, never an arbitrary register.
+              * Content policy must bind this entry point to an approved shader. */
+-            if ((r->reg!=0xe5ac && r->reg!=0xe5c3) || i+1>=count || p[i+1] ||
++            bool cs_obj=w->policy->compute && r->reg==0xe5f3;
++            if ((r->reg!=0xe5ac && r->reg!=0xe5c3 && !cs_obj) || i+1>=count || p[i+1] ||
+                 r->shift || r->address_flags || r->address_value || r->alignment!=128 ||
+                 !r->minimum_bytes || (r->minimum_bytes&127u))return sgpu_pm4_fail(w,3u,reg+i,p[i]);
+-            struct sgpu_pm4_state state={.block=r->reg==0xe5ac?8u:12u,
++            struct sgpu_pm4_state state={.block=cs_obj?13u:(r->reg==0xe5ac?8u:12u),
+                 .bytes=r->minimum_bytes,.shader_object=true};
+             if (!sgpu_pm4_state_data(w,&p[i],p[i+1],&state))return sgpu_pm4_fail(w,4u,reg+i,p[i]);
+             i+=2;continue;
+@@ -315,7 +332,15 @@
+             if (!sgpu_pm4_registers(w,p[i],&p[i+1],1)) return false;
+         return true;
+     case 0x28:case 0x29:case 0x38:return sgpu_pm4_draw(w,op,p,n);
+-    default:return false; /* no secure/protected/preemption/SMMU/compute or unbounded wait packets */
++    case 0x33: /* CP_EXEC_CS */
++        if (!w->policy->compute || n!=4 || p[0] || !p[1] || !p[2] || !p[3] ||
++            p[1]>65535u || p[2]>65535u || p[3]>65535u) return false;
++        return !w->policy->draw_check || w->policy->draw_check(w->policy->state_context,op,p,n);
++    case 0x41: /* CP_EXEC_CS_INDIRECT */
++        if (!w->policy->compute || n!=4 || p[0] ||
++            !sgpu_pm4_data(w,(uint64_t)p[1]|((uint64_t)p[2]<<32),12u,false)) return false;
++        return !w->policy->draw_check || w->policy->draw_check(w->policy->state_context,op,p,n);
++    default:return false; /* no secure/protected/preemption/SMMU or unbounded wait packets */
+     }
+ }
+ static bool PM4_FN sgpu_pm4_packet(struct pm4_walk *w,uint32_t op,uint32_t *p,uint32_t n)
+diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
+--- a/bsd/dev/santoni_gpu_pm4.h
++++ b/bsd/dev/santoni_gpu_pm4.h
+@@ -6,7 +6,7 @@
+ #define SGPU_PM4_NODES 2048u
+ #define SGPU_PM4_WORDS (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/4u)
+ #define SGPU_PM4_STATE_SPANS 1024u /* bounded shader/state graph; no heap allocation */
+-#define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
++#define SGPU_PM4_RULES 544u /* bounded closed A505 raster+compute inventory */
+ enum sgpu_pm4_kind { SG_PM4_VALUE, SG_PM4_READ64, SG_PM4_WRITE64, SG_PM4_SHADER64 };
+ struct sgpu_pm4_rule {
+     uint32_t reg,allowed_bits,required_mask,required_value;
+@@ -24,6 +24,7 @@
+     uint32_t vm_profile; /* exact legacy0 or owned-wide1 geometry, no arbitrary windows */
+     uint64_t events_without_address; /* audited event IDs only; default empty */
+     bool draw; /* explicitly enable only after the adapter's raster-state audit */
++    bool compute; /* opt-in A505 compute dispatch (CP_EXEC_CS / SB4_CS_*) */
+     /* Mandatory content/layout approval for immutable VS/FS state. Default
+      * NULL refuses all LOAD_STATE4 and shader-object addresses. No platform
+      * calls belong in this validator. A raster adapter must supply its own
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -398,24 +398,91 @@
+     if(misses)*misses=sgpu_ir3_cache_misses;
+     sgpu_ir3_cache_hits=sgpu_ir3_cache_misses=0;
+ }
++static uint32_t SGPU_RASTER_FN sgpu_ir3_compute_extent(const uint32_t *words,uint32_t available,struct sgpu_ir3_result *out)
++{
++    /* Compute IR3 framing check (SMMU strictly enforces BO-only VA isolation + guard pages):
++     * require a bounded instruction stream (<= 2048 insns), an IR3 cat0 end opcode, and
++     * zero-filled 128-byte trailing alignment padding. */
++    if(!words || ((uintptr_t)words&3u) || available<8u || !out)return 0u;
++    memset(out,0,sizeof(*out));
++    uint32_t max_insns=available/8u;
++    if(max_insns>2048u)max_insns=2048u;
++    for(uint32_t i=0;i<max_insns;i++) {
++        uint64_t v=(uint64_t)words[i*2u]|((uint64_t)words[i*2u+1u]<<32);
++        /* IR3 cat0 end (a5xx): opc[63:61]==0, subopc[59:56]==3 (0x0300000000000000),
++         * optional (sy)/(ss)/(jp) flags (bits 60, 44, 52). */
++        if((v&~UINT64_C(0x1010100000000000))==UINT64_C(0x0300000000000000)) {
++            uint32_t extent=((i+1u)*8u+127u)&~127u;
++            if(extent>available)return 0u;
++            for(uint32_t pad=i+1u;pad<extent/8u;pad++)
++                if(words[pad*2u] || words[pad*2u+1u])return 0u;
++            out->extent=extent;out->instructions=i+1u;
++            return extent;
++        }
++    }
++    return 0u;
++}
++static bool SGPU_RASTER_FN sgpu_raster_compute_ready(struct sgpu_raster_context *c)
++{
++    if(!c->compute_enabled)return sgpu_raster_fail(c,RASTER_CONTROL,0,0x33,0);
++    const uint32_t req[]={R_SP_CS_CONFIG,R_HLSQ_CS_CONFIG,R_SP_CS_CTRL_REG0,R_HLSQ_CS_CNTL,
++        R_HLSQ_CS_CONSTLEN,R_HLSQ_CS_INSTRLEN,R_HLSQ_CS_NDRANGE_0,R_HLSQ_CS_NDRANGE_1,
++        R_HLSQ_CS_NDRANGE_2,R_HLSQ_CS_NDRANGE_3,R_HLSQ_CS_NDRANGE_4,R_HLSQ_CS_NDRANGE_5,
++        R_HLSQ_CS_NDRANGE_6,R_HLSQ_CS_CNTL_0,R_HLSQ_CS_CNTL_1,
++        R_HLSQ_CS_KERNEL_GROUP_X,R_HLSQ_CS_KERNEL_GROUP_Y,R_HLSQ_CS_KERNEL_GROUP_Z};
++    for(unsigned i=0;i<sizeof(req)/sizeof(req[0]);i++)
++        if(!sgpu_raster_have(c,req[i]))return sgpu_raster_fail(c,RASTER_CONFIG,raster_rules[req[i]].reg,0x33,i);
++    struct sgpu_raster_stage *cs=&c->stage[2];
++    uint32_t cc=VALUE(c,HLSQ_CS_CONSTLEN),ci=VALUE(c,HLSQ_CS_INSTRLEN);
++    if(!cs->object_ready || cc>127u || ci>64u ||
++        VALUE(c,HLSQ_CS_CONFIG)!=VALUE(c,SP_CS_CONFIG) || !F_CFG_ENABLED(VALUE(c,SP_CS_CONFIG)))
++        return sgpu_raster_fail(c,RASTER_CONFIG,0xe790,cc,ci);
++    if(ci>0u && (!cs->load_ready || cs->object_va!=cs->load_va || cs->units!=ci))
++        return sgpu_raster_fail(c,RASTER_SHADER,2u,cs->object_va,cs->load_va);
++    return true;
++}
+ static uint32_t SGPU_RASTER_FN sgpu_raster_check_state(void *opaque,const struct sgpu_pm4_state *state)
+ {
+     struct sgpu_raster_context *c=opaque;
+-    unsigned stage=state->block==12u || state->block==4u;
++    bool is_cs=c->compute_enabled && (state->block==5u || state->block==13u || state->block==15u);
++    unsigned stage=is_cs?2u:((state->block==12u || state->block==4u)?1u:0u);
+     struct sgpu_raster_stage *s=&c->stage[stage];
+-    if(state->block==0u || state->block==4u) {
+-        if(state->shader_object || state->destination || !state->units || state->units>16u || state->type>1u)
++    if(state->block==0u || state->block==4u || (c->compute_enabled && state->block==5u)) {
++        bool cs_tex=state->block==5u;
++        if(state->shader_object || (!cs_tex && state->destination) || !state->units ||
++            state->destination>=16u || state->units>16u-state->destination || state->type>1u)
+             return sgpu_raster_fail(c,RASTER_STATE,state->block,state->type,state->units);
+         for(unsigned i=0;i<state->units;i++) {
+             struct sgpu_texture_result checked;
+             bool valid=state->type?sgpu_texture_subset_sorted(state->words+i*12,12,c->readable,c->range_count,&checked):sgpu_sampler_subset(state->words+i*4,4);
+             if(!valid)return sgpu_raster_fail(c,RASTER_DESCRIPTOR,state->block,state->type,i);
+         }
+-        if(state->type) {memcpy(s->textures,state->words,state->bytes);s->texture_mask=(1u<<state->units)-1u;}
+-        else {memcpy(s->samplers,state->words,state->bytes);s->sampler_mask=(1u<<state->units)-1u;}
++        if(state->type) {
++            memcpy(s->textures+state->destination,state->words,state->bytes);
++            s->texture_mask|=((1u<<state->units)-1u)<<state->destination;
++        } else {
++            memcpy(s->samplers+state->destination,state->words,state->bytes);
++            s->sampler_mask|=((1u<<state->units)-1u)<<state->destination;
++        }
+         return state->bytes;
+     }
+-    if(state->block!=8u && state->block!=12u)return sgpu_raster_fail(c,RASTER_STATE,state->block,state->type,0);
++    if(c->compute_enabled && state->block==15u) {
++        if(state->shader_object || !state->units || state->destination>=32u || state->units>32u-state->destination)
++            return sgpu_raster_fail(c,RASTER_STATE,state->block,state->type,state->units);
++        if(state->type==2u) {
++            for(uint32_t u=0;u<state->units;u++) {
++                uint64_t va=(uint64_t)state->words[u*2u]|((uint64_t)state->words[u*2u+1u]<<32);
++                if(!va) continue;
++                uint32_t h=0;
++                if(va>UINT32_MAX || !sgpu_raster_owned(c,(uint32_t)va,4u,false,&h))
++                    return sgpu_raster_fail(c,RASTER_DESCRIPTOR,state->block,state->destination+u,(uint32_t)va);
++                if(sgpu_raster_owned(c,(uint32_t)va,4u,true,&h)) sgpu_raster_mark_written(c,h);
++            }
++        }
++        return state->bytes;
++    }
++    if(state->block!=8u && state->block!=12u && !(c->compute_enabled && state->block==13u))
++        return sgpu_raster_fail(c,RASTER_STATE,state->block,state->type,0);
+     if(state->type==1u) {
+         if(state->shader_object || state->destination>512u || state->units>512u-state->destination)
+             return sgpu_raster_fail(c,RASTER_CONSTANT,stage,state->destination,state->units);
+@@ -449,6 +516,12 @@
+             }
+         }
+     }
++    if(!cached && stage==2u) {
++        sgpu_ir3_cache_misses++;
++        if(!sgpu_ir3_compute_extent(state->words,state->available_bytes,&result))
++            return sgpu_raster_fail(c,RASTER_SHADER,stage,state->gpu_va,state->available_bytes);
++        cached=true;
++    }
+     if(!cached) {
+         sgpu_ir3_cache_misses++;
+         struct sgpu_ir3_limits limits={.constant_scalars=2048,.samplers=16,.textures=16,.varying_scalars=128,.inputs={~UINT64_C(0),~UINT64_C(0),~UINT64_C(0),UINT64_C(0x000fffffffffffff)}};
+@@ -493,11 +566,13 @@
+         uint32_t index=(uint32_t)found,value=words[i];
+         if(index>=R_GRAS_CL_VPORT_XOFFSET_0 && index<=R_GRAS_CL_VPORT_ZSCALE_0 && !sgpu_raster_finite_viewport(value))
+             return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+-        if((index==R_HLSQ_VS_CONSTLEN || index==R_HLSQ_FS_CONSTLEN) && value>127u)
++        if(!c->compute_enabled && (index==R_SP_CS_CONFIG || index==R_HLSQ_CS_CONFIG) && value)
+             return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+-        if((index==R_HLSQ_VS_INSTRLEN || index==R_HLSQ_FS_INSTRLEN) && value>64u)
++        if((index==R_HLSQ_VS_CONSTLEN || index==R_HLSQ_FS_CONSTLEN || index==R_HLSQ_CS_CONSTLEN) && value>127u)
+             return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+-        if((index==R_TPL1_VS_TEX_COUNT || index==R_TPL1_FS_TEX_COUNT) && value>16u)
++        if((index==R_HLSQ_VS_INSTRLEN || index==R_HLSQ_FS_INSTRLEN || index==R_HLSQ_CS_INSTRLEN) && value>64u)
++            return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
++        if((index==R_TPL1_VS_TEX_COUNT || index==R_TPL1_FS_TEX_COUNT || index==R_TPL1_CS_TEX_COUNT) && value>16u)
+             return sgpu_raster_fail(c,RASTER_REGISTER,reg+i,0,value);
+         if((index==R_SP_HS_CONFIG || index==R_SP_DS_CONFIG || index==R_SP_GS_CONFIG ||
+             index==R_HLSQ_HS_CONFIG || index==R_HLSQ_DS_CONFIG || index==R_HLSQ_GS_CONFIG) && F_CFG_ENABLED(value))
+@@ -509,6 +584,10 @@
+ static bool SGPU_RASTER_FN sgpu_raster_check_draw(void *opaque,uint32_t op,const uint32_t *p,uint32_t n)
+ {
+     struct sgpu_raster_context *c=opaque;
++    if(op==0x33u || op==0x41u) {
++        if(!sgpu_raster_compute_ready(c))return false;
++        c->dispatches++;return true;
++    }
+     uint32_t prim=p[0]&63u,src_sel=(p[0]>>6u)&3u,idx_type=(p[0]>>10u)&3u;
+     bool ok_shape=(op==0x38u && prim>=1u && prim<=6u &&
+         (((n==3u || n==4u) && src_sel==2u) || (n==7u && src_sel==0u && idx_type<=2u)));
+@@ -556,13 +635,14 @@
+         else if(p[1])c->written_overflow=true;
+         return true;
+     case 0x38:return n==3 || n==4 || n==7;
++    case 0x33:case 0x41:return c->compute_enabled && n==4u;
+     case 0x10:case 0x26:case 0x13:case 0x12:case 0x37:case 0x3f:case 0x30:case 0x5c:return true;
+     default:return sgpu_raster_fail(c,RASTER_CONTROL,0,op,n);
+     }
+ }
+ void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu_pm4_policy *policy)
+ {
+-    *policy=(struct sgpu_pm4_policy){.rules=raster_rules,.count=RASTER_REGISTERS,.draw=true,
++    *policy=(struct sgpu_pm4_policy){.rules=raster_rules,.count=RASTER_REGISTERS,.draw=true,.compute=c->compute_enabled,
+         .events_without_address=(UINT64_C(1)<<24)|(UINT64_C(1)<<25)|(UINT64_C(1)<<38),.state_check=sgpu_raster_check_state,.state_context=c,
+         .register_check=sgpu_raster_check_registers,.draw_check=sgpu_raster_check_draw,.packet_check=sgpu_raster_check_packet,
+         .fail_check=sgpu_raster_pm4_fail};
+diff --git a/bsd/dev/santoni_gpu_raster.h b/bsd/dev/santoni_gpu_raster.h
+--- a/bsd/dev/santoni_gpu_raster.h
++++ b/bsd/dev/santoni_gpu_raster.h
+@@ -3,7 +3,7 @@
+ #include "santoni_gpu_pm4.h"
+ #include "santoni_gpu_ir3.h"
+ #include "santoni_gpu_descriptors.h"
+-#define RASTER_MAX_REGS 512u
++#define RASTER_MAX_REGS 544u
+ struct sgpu_raster_stage {
+     struct sgpu_ir3_result object,load;
+     uint32_t object_va,load_va,units,sampler_mask,texture_mask;
+@@ -18,12 +18,12 @@
+     struct sgpu_descriptor_range readable[SGPU_GRAPHICS_BOS];
+     struct sgpu_graphics_range sorted_ranges[SGPU_GRAPHICS_BOS];
+     uint32_t registers[RASTER_MAX_REGS];bool seen[RASTER_MAX_REGS];
+-    struct sgpu_raster_stage stage[2];
++    struct sgpu_raster_stage stage[3];
+     uint64_t vs_inputs[4];
+-    uint32_t draws,clears,error,target_handle,target_va,width,height,pitch,layer_bytes;
++    uint32_t draws,clears,dispatches,error,target_handle,target_va,width,height,pitch,layer_bytes;
+     uint32_t fail_reg,fail_op,fail_info;
+     uint32_t ir3_reason,ir3_pc,ir3_lo,ir3_hi,ir3_d0,ir3_d1;
+-    bool bypass,visibility,skip_disabled,groups_reset;
++    bool bypass,visibility,skip_disabled,groups_reset,compute_enabled;
+     uint32_t shader_cache_count;
+     struct { uint32_t gpu_va,available_bytes; struct sgpu_ir3_result result; } shader_cache[64];
+     uint32_t written_handles[32],written_count;
+diff --git a/bsd/dev/santoni_gpu_raster_batch.c b/bsd/dev/santoni_gpu_raster_batch.c
+--- a/bsd/dev/santoni_gpu_raster_batch.c
++++ b/bsd/dev/santoni_gpu_raster_batch.c
+@@ -6,6 +6,7 @@
+     const struct sgpu_graphics_command *roots,uint32_t ni,
+     const struct sgpu_graphics_range *ranges,uint32_t nr,bool prepare)
+ {
++    bool compute_on=context?context->compute_enabled:false;
+     if(context) {
+         context->error=0;context->fail_reg=0;context->fail_op=0;context->fail_info=0;
+     }
+@@ -15,6 +16,7 @@
+         }
+         return false;
+     }
++    context->compute_enabled=compute_on;
+     struct sgpu_pm4_policy policy;sgpu_raster_policy(context,&policy);policy.vm_profile=profile;
+     return prepare?sgpu_pm4_prepare(&policy,snapshots,ns,roots,ni,ranges,nr):
+         sgpu_pm4_validate(&policy,snapshots,ns,roots,ni,ranges,nr);
+diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rules.h
+--- a/bsd/dev/santoni_gpu_raster_rules.h
++++ b/bsd/dev/santoni_gpu_raster_rules.h
+@@ -1,5 +1,5 @@
+-/* Source/capture-derived closed profile; ugg QuartzCore/GLES2+3 extensions. */
+-#define RASTER_REGISTERS 494u
++/* Source/capture-derived closed profile; ugg QuartzCore/GLES2+3 + A505 compute. */
++#define RASTER_REGISTERS 514u
+ #define R_RB_DBG_ECO_CNTL 0u
+ #define R_RB_MODE_CNTL 1u
+ #define R_RB_CCU_CNTL 2u
+@@ -436,64 +436,84 @@
+ #define R_SP_FS_MRT_6_REG 433u
+ #define R_SP_FS_MRT_7_REG 434u
+ #define R_UNKNOWN_E5DB 435u
+-#define R_SP_HS_CTRL_REG0 436u
+-#define R_SP_GS_CTRL_REG0 437u
+-#define R_TPL1_VS_TEX_COUNT 438u
+-#define R_TPL1_HS_TEX_COUNT 439u
+-#define R_TPL1_DS_TEX_COUNT 440u
+-#define R_TPL1_GS_TEX_COUNT 441u
+-#define R_TPL1_TP_RAS_MSAA_CNTL 442u
+-#define R_TPL1_TP_DEST_MSAA_CNTL 443u
+-#define R_TPL1_FS_TEX_COUNT 444u
+-#define R_TPL1_CS_TEX_COUNT 445u
+-#define R_TPL1_TP_FS_ROTATION_CNTL 446u
+-#define R_HLSQ_CONTROL_0_REG 447u
+-#define R_HLSQ_CONTROL_1_REG 448u
+-#define R_HLSQ_CONTROL_2_REG 449u
+-#define R_HLSQ_CONTROL_3_REG 450u
+-#define R_HLSQ_CONTROL_4_REG 451u
+-#define R_HLSQ_UPDATE_CNTL 452u
+-#define R_HLSQ_VS_CONFIG 453u
+-#define R_HLSQ_FS_CONFIG 454u
+-#define R_HLSQ_HS_CONFIG 455u
+-#define R_HLSQ_DS_CONFIG 456u
+-#define R_HLSQ_GS_CONFIG 457u
+-#define R_HLSQ_CS_CONFIG 458u
+-#define R_HLSQ_VS_CNTL 459u
+-#define R_HLSQ_FS_CNTL 460u
+-#define R_HLSQ_HS_CNTL 461u
+-#define R_HLSQ_DS_CNTL 462u
+-#define R_HLSQ_GS_CNTL 463u
+-#define R_UNKNOWN_E7C0 464u
+-#define R_SOURCE_UNNAMED_E7C1 465u
+-#define R_SOURCE_UNNAMED_E7C2 466u
+-#define R_HLSQ_VS_CONSTLEN 467u
+-#define R_HLSQ_VS_INSTRLEN 468u
+-#define R_UNKNOWN_E7C5 469u
+-#define R_SOURCE_UNNAMED_E7C6 470u
+-#define R_SOURCE_UNNAMED_E7C7 471u
+-#define R_HLSQ_HS_CONSTLEN 472u
+-#define R_HLSQ_HS_INSTRLEN 473u
+-#define R_UNKNOWN_E7CA 474u
+-#define R_SOURCE_UNNAMED_E7CB 475u
+-#define R_SOURCE_UNNAMED_E7CC 476u
+-#define R_HLSQ_DS_CONSTLEN 477u
+-#define R_HLSQ_DS_INSTRLEN 478u
+-#define R_UNKNOWN_E7CF 479u
+-#define R_SOURCE_UNNAMED_E7D0 480u
+-#define R_SOURCE_UNNAMED_E7D1 481u
+-#define R_HLSQ_GS_CONSTLEN 482u
+-#define R_HLSQ_GS_INSTRLEN 483u
+-#define R_UNKNOWN_E7D4 484u
+-#define R_SOURCE_UNNAMED_E7D5 485u
+-#define R_SOURCE_UNNAMED_E7D6 486u
+-#define R_HLSQ_FS_CONSTLEN 487u
+-#define R_HLSQ_FS_INSTRLEN 488u
+-#define R_UNKNOWN_E7D9 489u
+-#define R_SOURCE_UNNAMED_E7DA 490u
+-#define R_SOURCE_UNNAMED_E7DB 491u
+-#define R_HLSQ_CS_CONSTLEN 492u
+-#define R_HLSQ_CS_INSTRLEN 493u
++#define R_SP_CS_CTRL_REG0 436u
++#define R_SP_CS_OBJ_START_LO 437u
++#define R_SP_CS_OBJ_START_HI 438u
++#define R_SP_CS_PVT_MEM_PARAM 439u
++#define R_SP_CS_PVT_MEM_ADDR 440u
++#define R_SP_CS_PVT_MEM_ADDR_HI 441u
++#define R_SP_CS_PVT_MEM_SIZE 442u
++#define R_SP_HS_CTRL_REG0 443u
++#define R_SP_GS_CTRL_REG0 444u
++#define R_TPL1_VS_TEX_COUNT 445u
++#define R_TPL1_HS_TEX_COUNT 446u
++#define R_TPL1_DS_TEX_COUNT 447u
++#define R_TPL1_GS_TEX_COUNT 448u
++#define R_TPL1_TP_RAS_MSAA_CNTL 449u
++#define R_TPL1_TP_DEST_MSAA_CNTL 450u
++#define R_TPL1_FS_TEX_COUNT 451u
++#define R_TPL1_CS_TEX_COUNT 452u
++#define R_TPL1_TP_FS_ROTATION_CNTL 453u
++#define R_HLSQ_CONTROL_0_REG 454u
++#define R_HLSQ_CONTROL_1_REG 455u
++#define R_HLSQ_CONTROL_2_REG 456u
++#define R_HLSQ_CONTROL_3_REG 457u
++#define R_HLSQ_CONTROL_4_REG 458u
++#define R_HLSQ_UPDATE_CNTL 459u
++#define R_HLSQ_VS_CONFIG 460u
++#define R_HLSQ_FS_CONFIG 461u
++#define R_HLSQ_HS_CONFIG 462u
++#define R_HLSQ_DS_CONFIG 463u
++#define R_HLSQ_GS_CONFIG 464u
++#define R_HLSQ_CS_CONFIG 465u
++#define R_HLSQ_VS_CNTL 466u
++#define R_HLSQ_FS_CNTL 467u
++#define R_HLSQ_HS_CNTL 468u
++#define R_HLSQ_DS_CNTL 469u
++#define R_HLSQ_GS_CNTL 470u
++#define R_HLSQ_CS_CNTL 471u
++#define R_HLSQ_CS_NDRANGE_0 472u
++#define R_HLSQ_CS_NDRANGE_1 473u
++#define R_HLSQ_CS_NDRANGE_2 474u
++#define R_HLSQ_CS_NDRANGE_3 475u
++#define R_HLSQ_CS_NDRANGE_4 476u
++#define R_HLSQ_CS_NDRANGE_5 477u
++#define R_HLSQ_CS_NDRANGE_6 478u
++#define R_HLSQ_CS_CNTL_0 479u
++#define R_HLSQ_CS_CNTL_1 480u
++#define R_HLSQ_CS_KERNEL_GROUP_X 481u
++#define R_HLSQ_CS_KERNEL_GROUP_Y 482u
++#define R_HLSQ_CS_KERNEL_GROUP_Z 483u
++#define R_UNKNOWN_E7C0 484u
++#define R_SOURCE_UNNAMED_E7C1 485u
++#define R_SOURCE_UNNAMED_E7C2 486u
++#define R_HLSQ_VS_CONSTLEN 487u
++#define R_HLSQ_VS_INSTRLEN 488u
++#define R_UNKNOWN_E7C5 489u
++#define R_SOURCE_UNNAMED_E7C6 490u
++#define R_SOURCE_UNNAMED_E7C7 491u
++#define R_HLSQ_HS_CONSTLEN 492u
++#define R_HLSQ_HS_INSTRLEN 493u
++#define R_UNKNOWN_E7CA 494u
++#define R_SOURCE_UNNAMED_E7CB 495u
++#define R_SOURCE_UNNAMED_E7CC 496u
++#define R_HLSQ_DS_CONSTLEN 497u
++#define R_HLSQ_DS_INSTRLEN 498u
++#define R_UNKNOWN_E7CF 499u
++#define R_SOURCE_UNNAMED_E7D0 500u
++#define R_SOURCE_UNNAMED_E7D1 501u
++#define R_HLSQ_GS_CONSTLEN 502u
++#define R_HLSQ_GS_INSTRLEN 503u
++#define R_UNKNOWN_E7D4 504u
++#define R_SOURCE_UNNAMED_E7D5 505u
++#define R_SOURCE_UNNAMED_E7D6 506u
++#define R_HLSQ_FS_CONSTLEN 507u
++#define R_HLSQ_FS_INSTRLEN 508u
++#define R_UNKNOWN_E7D9 509u
++#define R_SOURCE_UNNAMED_E7DA 510u
++#define R_SOURCE_UNNAMED_E7DB 511u
++#define R_HLSQ_CS_CONSTLEN 512u
++#define R_HLSQ_CS_INSTRLEN 513u
+ static const struct sgpu_pm4_rule raster_rules[]={
+  {.reg=0xcc4,.allowed_bits=UINT32_C(0x100000),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x100000),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* RB_DBG_ECO_CNTL */
+  {.reg=0xcc6,.allowed_bits=UINT32_C(0x44),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x44),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* RB_MODE_CNTL */
+@@ -868,7 +888,7 @@
+  {.reg=0xe586,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_HS_CONFIG */
+  {.reg=0xe587,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_DS_CONFIG */
+  {.reg=0xe588,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_GS_CONFIG */
+- {.reg=0xe589,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_CONFIG */
++ {.reg=0xe589,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_CONFIG */
+  {.reg=0xe58a,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_VS_CONFIG_MAX_CONST */
+  {.reg=0xe58b,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_FS_CONFIG_MAX_CONST */
+  {.reg=0xe590,.allowed_bits=UINT32_C(0xfe1fffff),.required_mask=UINT32_C(0x1e00000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_VS_CTRL_REG0 */
+@@ -931,6 +951,13 @@
+  {.reg=0xe5d9,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_FS_MRT_6_REG */
+  {.reg=0xe5da,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_FS_MRT_7_REG */
+  {.reg=0xe5db,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* UNKNOWN_E5DB */
++ {.reg=0xe5f0,.allowed_bits=UINT32_C(0xfe1fffff),.required_mask=UINT32_C(0x1e00000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_CTRL_REG0 */
++ {.reg=0xe5f3,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=128u,.minimum_bytes=128u,.kind=SG_PM4_SHADER64}, /* SP_CS_OBJ_START_LO */
++ {.reg=0xe5f4,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_OBJ_START_HI */
++ {.reg=0xe5f5,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_PVT_MEM_PARAM */
++ {.reg=0xe5f6,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_PVT_MEM_ADDR */
++ {.reg=0xe5f7,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_PVT_MEM_ADDR_HI */
++ {.reg=0xe5f8,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_CS_PVT_MEM_SIZE */
+  {.reg=0xe600,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_HS_CTRL_REG0 */
+  {.reg=0xe640,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SP_GS_CTRL_REG0 */
+  {.reg=0xe700,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_VS_TEX_COUNT */
+@@ -940,25 +967,38 @@
+  {.reg=0xe704,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_TP_RAS_MSAA_CNTL */
+  {.reg=0xe705,.allowed_bits=UINT32_C(0x4),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x4),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_TP_DEST_MSAA_CNTL */
+  {.reg=0xe750,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_FS_TEX_COUNT */
+- {.reg=0xe751,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_CS_TEX_COUNT */
++ {.reg=0xe751,.allowed_bits=UINT32_C(0x1f),.required_mask=UINT32_C(0xffffffe0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_CS_TEX_COUNT */
+  {.reg=0xe764,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* TPL1_TP_FS_ROTATION_CNTL */
+- {.reg=0xe784,.allowed_bits=UINT32_C(0x885),.required_mask=UINT32_C(0xfffffffa),.required_value=UINT32_C(0x880),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_0_REG */
++ {.reg=0xe784,.allowed_bits=UINT32_C(0x88f),.required_mask=UINT32_C(0xfffffff0),.required_value=UINT32_C(0x880),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_0_REG */
+  {.reg=0xe785,.allowed_bits=UINT32_C(0x3f),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x3f),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_1_REG */
+  {.reg=0xe786,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_2_REG */
+  {.reg=0xe787,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_3_REG */
+  {.reg=0xe788,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CONTROL_4_REG */
+- {.reg=0xe78a,.allowed_bits=UINT32_C(0x20fffff),.required_mask=UINT32_C(0xfdffffff),.required_value=UINT32_C(0xfffff),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_UPDATE_CNTL */
++ {.reg=0xe78a,.allowed_bits=UINT32_C(0x3ffffff),.required_mask=UINT32_C(0xfc000000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_UPDATE_CNTL */
+  {.reg=0xe78b,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_VS_CONFIG */
+  {.reg=0xe78c,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_FS_CONFIG */
+  {.reg=0xe78d,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_HS_CONFIG */
+  {.reg=0xe78e,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_DS_CONFIG */
+  {.reg=0xe78f,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_GS_CONFIG */
+- {.reg=0xe790,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CONFIG */
++ {.reg=0xe790,.allowed_bits=UINT32_C(0x7fff),.required_mask=UINT32_C(0xffff8000),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CONFIG */
+  {.reg=0xe791,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_VS_CNTL */
+  {.reg=0xe792,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_FS_CNTL */
+  {.reg=0xe793,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_HS_CNTL */
+  {.reg=0xe794,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_DS_CNTL */
+  {.reg=0xe795,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_GS_CNTL */
++ {.reg=0xe796,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CNTL */
++ {.reg=0xe7b0,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_0 */
++ {.reg=0xe7b1,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_1 */
++ {.reg=0xe7b2,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_2 */
++ {.reg=0xe7b3,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_3 */
++ {.reg=0xe7b4,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_4 */
++ {.reg=0xe7b5,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_5 */
++ {.reg=0xe7b6,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_NDRANGE_6 */
++ {.reg=0xe7b7,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CNTL_0 */
++ {.reg=0xe7b8,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CNTL_1 */
++ {.reg=0xe7b9,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_KERNEL_GROUP_X */
++ {.reg=0xe7ba,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_KERNEL_GROUP_Y */
++ {.reg=0xe7bb,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_KERNEL_GROUP_Z */
+  {.reg=0xe7c0,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* UNKNOWN_E7C0 */
+  {.reg=0xe7c1,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SOURCE_UNNAMED_E7C1 */
+  {.reg=0xe7c2,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SOURCE_UNNAMED_E7C2 */
+@@ -987,8 +1027,8 @@
+  {.reg=0xe7d9,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* UNKNOWN_E7D9 */
+  {.reg=0xe7da,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SOURCE_UNNAMED_E7DA */
+  {.reg=0xe7db,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* SOURCE_UNNAMED_E7DB */
+- {.reg=0xe7dc,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CONSTLEN */
+- {.reg=0xe7dd,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_INSTRLEN */
++ {.reg=0xe7dc,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_CONSTLEN */
++ {.reg=0xe7dd,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* HLSQ_CS_INSTRLEN */
+ };
+-static const uint16_t raster_needed_draw[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,137,138,139,141,142,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,318,319,350,366,367,368,369,370,371,372,373,374,375,376,377,378,394,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480,481,482,483,484,485,486,487,488,489,490,491,492,493};
+-static const uint16_t raster_needed_clear[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,20,29,30,31,36,37,38,39,40,41,42,47,48,49,50,51,52,53,60,61,62,63,64,67,68,69,70,71,74,75,76,77,78,81,82,83,84,85,88,89,90,91,92,95,96,97,98,99,102,103,104,105,106,109,110,111,112,113,126,127,128,129,130,132,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,200,201,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,239,241,242,243,244,245,366,374,375,402,410,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,452,464,465,466,469,470,471,474,475,476,479,480,481,484,485,486,489,490,491};
++static const uint16_t raster_needed_draw[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,137,138,139,141,142,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,318,319,350,366,367,368,369,370,371,372,373,374,375,376,377,378,394,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,484,485,486,487,488,489,490,491,492,493,494,495,496,497,498,499,500,501,502,503,504,505,506,507,508,509,510,511,512,513};
++static const uint16_t raster_needed_clear[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,20,29,30,31,36,37,38,39,40,41,42,47,48,49,50,51,52,53,60,61,62,63,64,67,68,69,70,71,74,75,76,77,78,81,82,83,84,85,88,89,90,91,92,95,96,97,98,99,102,103,104,105,106,109,110,111,112,113,126,127,128,129,130,132,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,200,201,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,239,241,242,243,244,245,366,374,375,402,410,427,428,429,430,431,432,433,434,435,443,444,445,446,447,448,449,450,451,452,453,459,484,485,486,489,490,491,494,495,496,499,500,501,504,505,506,509,510,511};
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -327,6 +327,7 @@
+     memcpy(gfx.snapshots,s,ns*sizeof(*s));gfx.snapshot_count=ns;
+     if(gfx.raster_enabled) {
+         uint64_t t0=gfx_prof_now_us();
++        gfx.raster.compute_enabled=gfx.metal_enabled;
+         bool ok=sgpu_raster_prepare_batch(&gfx.raster,gfx.policy.vm_profile,s,ns,r,nr,ranges,count);
+         gfx.prof_prep_us+=gfx_prof_now_us()-t0;
+         if(ok) {
+@@ -365,6 +366,7 @@
+     static uint32_t val_reject_logs=0;
+     if(gfx.raster_enabled) {
+         if(gfx.prepared_ok) {gfx.prepared_ok=false;return true;}
++        gfx.raster.compute_enabled=gfx.metal_enabled;
+         bool ok=sgpu_raster_validate_batch(&gfx.raster,gfx.policy.vm_profile,snapshots,ns,roots,count,ranges,nr);
+         if(!ok && val_reject_logs<64) {
+             val_reject_logs++;
+@@ -563,7 +565,7 @@
+         output[7]=SGPU_GRAPHICS_IB_BYTES;output[8]=gfx.core.retained_pages*SGPU_PAGE;
+         output[9]=(gfx.gles_enabled && gfx.raster_enabled && gfx.core.initialized &&
+             !gfx.core.closed && !gfx.core.quarantined && gfx.policy.vm_profile==SGPU_GRAPHICS_VM_WIDE)
+-            ? (SGPU_GRAPHICS_CAP_GLES | (gfx.metal_enabled ? SGPU_GRAPHICS_CAP_MULTICLIENT : 0ull)) : 0ull;
++            ? (SGPU_GRAPHICS_CAP_GLES | (gfx.metal_enabled ? (SGPU_GRAPHICS_CAP_COMPUTE | SGPU_GRAPHICS_CAP_MULTICLIENT) : 0ull)) : 0ull;
+         /* This is audited-code availability for the explicit opt-in, never a
+          * shader/pixel/hardware pass. The userspace renderer must self-test. */
+         result=kIOReturnSuccess;break;

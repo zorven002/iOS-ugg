@@ -1,0 +1,249 @@
+From: Agent <agent@local>
+Subject: [PATCH] ugg: scale 1125x2436 logical desktop onto 720x1280 panel
+
+Present native D22AP (1125x2436) canvas dimensions while scaling
+full-screen and multi-layer frames cleanly onto the 720x1280 24bpp panel
+so iOS does not show the red rdar://45025538 unsupported-resolution banner.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -151,10 +151,13 @@
+ 	SweetSurface *fSurface;         /* the composed BGRA frame as an IOSurface */
+ 	uint32_t      fBpp;             /* panel bytes per pixel: 4, or 3 for 24-bit BGR */
+ 	uint32_t      fPanelStride;     /* panel bytes per row (3 * fWidth when fBpp == 3) */
++	uint32_t      fComposeW, fComposeH, fComposeStride;
++	bool          fScalePanel;
+ 	uintptr_t     fPanelVA;         /* write-combined mapping of the panel memory */
+ 	IOMemoryDescriptor *fPanelMem;
+ 	IOMemoryMap  *fPanelMap;
+ 	void          blitPanel();
++	void          blitScaledPanel();
+ 	IOLock       *fLock;            /* swaps and client list */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+@@ -309,17 +312,30 @@
+ 	}
+ 	/* Layers are always composed in 32-bit BGRA; the panel may be 24-bit. */
+ 	fRowBytes = fWidth * 4;
+-	int native = 0;
++	int native = 0, mode750 = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	PE_parse_boot_argn("sweetfb_750p", &mode750, sizeof(mode750));
++	uint32_t targetW = mode750 ? 828u : SWEET_FB_LOGICAL_W;
++	uint32_t targetH = mode750 ? 1792u : SWEET_FB_LOGICAL_H;
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
+-	}
+-	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+-	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+-	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	if (!native && fWidth <= targetW && fHeight <= targetH) {
++		fLogicalW = targetW;
++		fLogicalH = targetH;
++	}
++	fScalePanel = (fBpp == 3 && !native && (fLogicalW > fWidth || fLogicalH > fHeight));
++	fComposeW = fScalePanel ? fLogicalW : fWidth;
++	fComposeH = fScalePanel ? fLogicalH : fHeight;
++	fComposeStride = fComposeW * 4;
++	if (fScalePanel) {
++		/* Full logical desktop scaled cleanly onto physical panel (no edge crop). */
++		fOffX = 0;
++		fOffY = 0;
++	} else {
++		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
++		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
++		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	if (fBpp == 4) {
+@@ -332,9 +348,9 @@
+ 		 * santoni: a 24-bit panel is not a 32-bit IOSurface (bytesPerRow
+ 		 * 2160 < 4 * 720), and CoreAnimation would render 4-byte pixels
+ 		 * straight into it. Publish a 32-bit shadow frame instead, compose
+-		 * the layers there, and convert it to the panel in blitPanel().
++		 * the layers there, and convert/scale it to the panel in blitScaledPanel().
+ 		 */
+-		fSurface = sweet_surface_create_buffer(fWidth, fHeight, fRowBytes,
++		fSurface = sweet_surface_create_buffer(fComposeW, fComposeH, fComposeStride,
+ 		    SWEET_FB_FORMAT_BGRA);
+ 		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys,
+ 		    ((vm_size_t)fPanelStride * fHeight + page_size - 1) & ~(vm_size_t)(page_size - 1),
+@@ -749,6 +765,83 @@
+ 	}
+ }
+ 
++static void
++sweet_bgra_to_bgr24_scaled(uintptr_t panel, uint32_t panelStride, uint32_t dstW, uint32_t dstH,
++    const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH)
++{
++	if (dstW == 0 || dstH == 0 || srcW == 0 || srcH == 0) {
++		return;
++	}
++	static uint16_t sx_lut[1024];
++	static uint32_t lut_dw = 0, lut_sw = 0;
++	uint64_t xstep = ((uint64_t)srcW << 32) / dstW;
++	uint64_t ystep = ((uint64_t)srcH << 32) / dstH;
++	bool use_lut = (dstW <= 1024u && srcW <= 65535u);
++	if (use_lut && (lut_dw != dstW || lut_sw != srcW)) {
++		uint64_t xp = xstep >> 1;
++		for (uint32_t i = 0; i < dstW; i++, xp += xstep) {
++			uint32_t sx = (uint32_t)(xp >> 32);
++			sx_lut[i] = (uint16_t)(sx < srcW ? sx : srcW - 1u);
++		}
++		lut_dw = dstW;
++		lut_sw = srcW;
++	}
++	uint64_t ypos = ystep >> 1;
++	for (uint32_t dy = 0; dy < dstH; dy++, ypos += ystep) {
++		uint32_t sy = (uint32_t)(ypos >> 32);
++		if (sy >= srcH) {
++			sy = srcH - 1u;
++		}
++		const uint32_t *in = (const uint32_t *)(src + (uint64_t)sy * srcStride);
++		volatile uint8_t *out = (volatile uint8_t *)(panel + (uint64_t)dy * panelStride);
++		uint32_t dx = 0;
++		if (use_lut && ((uintptr_t)out & 7u) == 0) {
++			for (; dx + 8u <= dstW; dx += 8u, out += 24) {
++				if (dx + 32u < dstW) {
++					__builtin_prefetch(&in[sx_lut[dx + 32u]], 0, 0);
++				}
++				uint64_t p0 = in[sx_lut[dx + 0u]] & 0x00ffffffull;
++				uint64_t p1 = in[sx_lut[dx + 1u]] & 0x00ffffffull;
++				uint64_t p2 = in[sx_lut[dx + 2u]] & 0x00ffffffull;
++				uint64_t p3 = in[sx_lut[dx + 3u]] & 0x00ffffffull;
++				uint64_t p4 = in[sx_lut[dx + 4u]] & 0x00ffffffull;
++				uint64_t p5 = in[sx_lut[dx + 5u]] & 0x00ffffffull;
++				uint64_t p6 = in[sx_lut[dx + 6u]] & 0x00ffffffull;
++				uint64_t p7 = in[sx_lut[dx + 7u]] & 0x00ffffffull;
++				volatile uint64_t *q = (volatile uint64_t *)(volatile void *)out;
++				q[0] = p0 | (p1 << 24) | ((p2 & 0xffffull) << 48);
++				q[1] = (p2 >> 16) | (p3 << 8) | (p4 << 32) | ((p5 & 0xffull) << 56);
++				q[2] = (p5 >> 8) | (p6 << 16) | (p7 << 40);
++			}
++		}
++		uint64_t xpos = (xstep >> 1) + (uint64_t)dx * xstep;
++		if (((uintptr_t)out & 3u) == 0) {
++			for (; dx + 4u <= dstW; dx += 4u, out += 12) {
++				uint32_t sx0 = (uint32_t)(xpos >> 32); xpos += xstep;
++				uint32_t sx1 = (uint32_t)(xpos >> 32); xpos += xstep;
++				uint32_t sx2 = (uint32_t)(xpos >> 32); xpos += xstep;
++				uint32_t sx3 = (uint32_t)(xpos >> 32); xpos += xstep;
++				uint32_t a = in[sx0 < srcW ? sx0 : srcW - 1u];
++				uint32_t b = in[sx1 < srcW ? sx1 : srcW - 1u];
++				uint32_t c = in[sx2 < srcW ? sx2 : srcW - 1u];
++				uint32_t d = in[sx3 < srcW ? sx3 : srcW - 1u];
++				volatile uint32_t *words = (volatile uint32_t *)(volatile void *)out;
++				words[0] = (a & 0x00ffffffu) | (b << 24);
++				words[1] = ((b >> 8) & 0x0000ffffu) | (c << 16);
++				words[2] = ((c >> 16) & 0x000000ffu) | (d << 8);
++			}
++		}
++		for (; dx < dstW; dx++, xpos += xstep) {
++			uint32_t sx = (uint32_t)(xpos >> 32);
++			uint32_t p = in[sx < srcW ? sx : srcW - 1u];
++			out[0] = (uint8_t)p;
++			out[1] = (uint8_t)(p >> 8);
++			out[2] = (uint8_t)(p >> 16);
++			out += 3;
++		}
++	}
++}
++
+ void
+ AppleCLCD::blitPanel()
+ {
+@@ -757,6 +850,22 @@
+ 	}
+ 	sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
+ 	    fRowBytes, fWidth, fHeight);
++	/* Write-combining memory: complete the stores before the panel fetches. */
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++AppleCLCD::blitScaledPanel()
++{
++	if (!fScalePanel) {
++		blitPanel();
++		return;
++	}
++	if (fBpp != 3 || fPanelVA == 0 || fPixels == 0) {
++		return;
++	}
++	sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
++	    (const uint8_t *)fPixels, fComposeStride, fComposeW, fComposeH);
+ 	/* Write-combining memory: complete the stores before the panel fetches. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+@@ -1253,16 +1362,23 @@
+ 				if (rw <= 0 || rh <= 0) { rw = (int32_t)s->width; rh = (int32_t)s->height; }
+ 				uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 				uintptr_t src = s->kernelAddress();
+-				uint64_t end = (uint64_t)s->offset + (uint64_t)(fHeight - 1) * s->bytesPerRow + (uint64_t)fWidth * 4;
++				uint32_t cw = fScalePanel ? fComposeW : fWidth;
++				uint32_t ch = fScalePanel ? fComposeH : fHeight;
++				uint64_t end = (uint64_t)s->offset + (uint64_t)(ch - 1) * s->bytesPerRow + (uint64_t)cw * 4;
+ 				if (src != 0 && bpe == 4 && sx == 0 && sy == 0 && dx == 0 && dy == 0 &&
+-				    rw == (int32_t)fWidth && rh == (int32_t)fHeight && s->width >= fWidth && s->height >= fHeight &&
++				    rw == (int32_t)cw && rh == (int32_t)ch && s->width >= cw && s->height >= ch &&
+ 				    s->elementWidth == 1 && s->elementHeight == 1 && s->memory != NULL && end <= s->memory->getLength()) {
+ 					if (sweet_fb_swaps_logged < 16) {
+ 						sweet_fb_swaps_logged++;
+-						IOLog("SWEET FB: direct-bgr24 swap %u surface %u %ux%u bpr %u\n",
+-						    get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
++						IOLog("SWEET FB: direct-bgr24%s swap %u surface %u %ux%u bpr %u\n",
++						    fScalePanel ? "-scaled" : "", get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
+ 					}
+-					sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)(src + s->offset), s->bytesPerRow, fWidth, fHeight);
++					if (fScalePanel) {
++						sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
++						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
++					} else {
++						sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)(src + s->offset), s->bytesPerRow, fWidth, fHeight);
++					}
+ 					__asm__ volatile("dsb sy" ::: "memory");
+ 					s->release();
+ 					return;
+@@ -1325,11 +1441,14 @@
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
+ 		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
+-		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
++		uint32_t dstW = fScalePanel ? fComposeW : fWidth;
++		uint32_t dstH = fScalePanel ? fComposeH : fHeight;
++		uint32_t dstStride = fScalePanel ? fComposeStride : fRowBytes;
++		if (w > (int32_t)dstW - dx) {
++			w = (int32_t)dstW - dx;
++		}
++		if (h > (int32_t)dstH - dy) {
++			h = (int32_t)dstH - dy;
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+@@ -1339,7 +1458,7 @@
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				memcpy((void *)(dst + (uint64_t)(dy + y) * dstStride + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+@@ -1350,7 +1469,7 @@
+ 		flipBack();
+ 	} else {
+ 		/* santoni: no MDP to scan the composed frame, push it to the panel. */
+-		blitPanel();
++		blitScaledPanel();
+ 	}
+ }
+ 

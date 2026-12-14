@@ -1,0 +1,568 @@
+--- a/bsd/dev/santoni_gpu.c	2026-12-08 05:14:42.000000000 +0000
++++ b/bsd/dev/santoni_gpu.c	2026-12-08 06:38:41.971414900 +0000
+@@ -1501,8 +1501,11 @@
+         thread_terminate_self();
+         return;
+     }
+-    printf("SANTONI GPU: worker entered mode=%u; delay 15s before hardware access\n", sg.mode);
+-    sgpu_kernel_wait_us(NULL, 15000000u); /* let storage and physical inputs start normally */
++    uint32_t delay_ms = 1000u;
++    (void)PE_parse_boot_argn("santonigpu_delay_ms", &delay_ms, sizeof(delay_ms));
++    if (delay_ms > 30000u) delay_ms = 30000u;
++    printf("SANTONI GPU: worker entered mode=%u; delay %ums before hardware access\n", sg.mode, delay_ms);
++    if (delay_ms) sgpu_kernel_wait_us(NULL, delay_ms * 1000u); /* let storage and physical inputs start normally */
+     if (!santoni_gpu_user_launch_worker_ready(sg.mode)) {
+         printf("SANTONI GPU: EL0 launcher not ready; no hardware access\n");
+         thread_terminate_self();
+--- a/bsd/dev/santoni_gpu_core.c	2026-12-08 05:14:42.000000000 +0000
++++ b/bsd/dev/santoni_gpu_core.c	2026-12-08 06:38:42.000748200 +0000
+@@ -3207,9 +3207,9 @@
+     if (!p->gpu_live || !p->gpu_owned || !p->gpu_resumed || !p->smmu_live ||
+         !p->dma_exposed || !p->commands_started || p->restoring) return false;
+     if (read32(p,SG_GPU,SG_RB_WPTR)!=wptr) return false;
+-    if (!poll(p,SG_GPU,SG_RB_RPTR,~0u,wptr,10000)) return false;
++    if (!poll(p,SG_GPU,SG_RB_RPTR,~0u,wptr,50000)) return false;
+     sgpu_ui_faults(p);
+-    return !has_fault(p->report) && poll(p,SG_GPU,SG_STATUS,SG_IDLE_MASK,0,10000);
++    return !has_fault(p->report) && poll(p,SG_GPU,SG_STATUS,SG_IDLE_MASK,0,50000);
+ }
+ uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
+ {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
+@@ -3265,9 +3265,9 @@
+         }
+         sgpu_graphics_hw.tlb_dirty=false;
+     }
+-    if (!checked_write32(p,SG_GPU,SG_RB_WPTR,~0u,pos+n) ||
+-        !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,POLL_US) ||
+-        !poll(p,SG_GPU,SG_STATUS,SG_IDLE_MASK,0,POLL_US)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
++    /* True async publish: kick RB_WPTR and return immediately so CPU can
++     * prepare the next batch in parallel; sgpu_graphics_wait() checks fence + idle. */
++    if (!checked_write32(p,SG_GPU,SG_RB_WPTR,~0u,pos+n)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
+     ok=true;
+ done:
+     p->report=saved;return ok;
+--- a/bsd/dev/santoni_gpu_graphics.c	2026-12-08 05:14:42.000000000 +0000
++++ b/bsd/dev/santoni_gpu_graphics.c	2026-12-08 06:38:42.016455900 +0000
+@@ -457,7 +457,8 @@
+             c->completed=sequence;c->active=0;
+             return sgpu_graphics_drop_snapshots(c);
+         }
+-        c->ops.wait_us(c->ops.ctx,i<20u?10u:(i<200u?100u:1000u));
++        /* Tight 10us poll for first 4.5ms covers UI batches without 100us/1ms oversleep. */
++        c->ops.wait_us(c->ops.ctx,i<450u?10u:(i<650u?100u:1000u));
+     }
+     return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
+ }
+--- a/bsd/dev/santoni_sdhci.c	2026-12-08 05:14:43.000000000 +0000
++++ b/bsd/dev/santoni_sdhci.c	2026-12-08 06:38:42.050818600 +0000
+@@ -3503,8 +3503,11 @@
+ } santoni_i2c_diag;
+ 
+ #define SPMI_CORE_PHYS          0x0200f000UL
++#define SPMI_CHNLS_PHYS         0x02400000UL
+ #define SPMI_OBS_PHYS           0x02c00000UL
++#define SPMI_CNFG_PHYS          0x0200a000UL
+ #define SPMI_APID_MAX           256
++#define SPMI_CMD_EXT_WRITEL     (0U << 27)
+ #define SPMI_CMD_EXT_READL      (1U << 27)
+ #define SPMI_STATUS_DONE        (1U << 0)
+ #define SPMI_STATUS_ERROR       (0x0eU)
+@@ -3707,44 +3710,68 @@
+ static LCK_GRP_DECLARE(santoni_spmi_grp, "santoni_spmi");
+ static LCK_MTX_DECLARE(santoni_spmi_lock, &santoni_spmi_grp);
+ 
+-static bool
+-santoni_spmi_read_locked(uint16_t addr, uint8_t *out)
+-{
+-	static vm_offset_t core, observers[SPMI_APID_MAX];
+-	/* This reader addresses SID 0: cache APID + 1 by peripheral ID. */
+-	static uint16_t apid_for_periph[256];
+-	uint16_t ppid = (addr >> 8) & 0xfffU;
+-	int apid = (int)apid_for_periph[ppid] - 1;
+-
+-	if (!core) {
+-		core = ml_io_map(SPMI_CORE_PHYS, 0x1000);
+-		if (!core) {
+-			return false;
++static vm_offset_t santoni_spmi_core;
++static vm_offset_t santoni_spmi_cnfg;
++static vm_offset_t santoni_spmi_observers[SPMI_APID_MAX];
++static vm_offset_t santoni_spmi_channels[SPMI_APID_MAX];
++static uint16_t santoni_spmi_apid_for_ppid[4096];
++
++static int
++santoni_spmi_find_apid_locked(uint8_t sid, uint16_t addr)
++{
++	uint16_t ppid = (uint16_t)(((uint16_t)(sid & 0xfU) << 8) | ((addr >> 8) & 0xffU));
++	int apid = (int)santoni_spmi_apid_for_ppid[ppid] - 1;
++	if (apid >= 0) {
++		return apid;
++	}
++	if (!santoni_spmi_core) {
++		santoni_spmi_core = ml_io_map(SPMI_CORE_PHYS, 0x1000);
++		if (!santoni_spmi_core) {
++			return -1;
+ 		}
+-		uint32_t hw_ver = *(volatile uint32_t *)core;
++		uint32_t hw_ver = *(volatile uint32_t *)santoni_spmi_core;
+ 		printf("SANTONI SPMI: hw_ver=%#x\n", hw_ver);
+ 	}
+-
+-	/* v2 (0x20020000 on santoni) uses APID-indexed map at 0x800.
+-	 * Linux pmic_arb_apid_map_offset_v2() = 0x800 + 4*APID; v7 uses
+-	 * 0x2000 + 4*APID. The 0x2000 PPID table does not exist on v2. */
+-	for (int i = 0; apid < 0 && i < SPMI_APID_MAX; i++) {
+-		uint32_t map = *(volatile uint32_t *)(core + 0x800 + 4 * i);
++	/* v2 (0x20010000/0x20020000) uses APID-indexed map at core + 0x800 + 4*APID. */
++	for (int i = 0; i < SPMI_APID_MAX; i++) {
++		uint32_t map = *(volatile uint32_t *)(santoni_spmi_core + 0x800 + 4 * i);
+ 		if (map && ((map >> 8) & 0xfffU) == ppid) {
+-			apid = i;
+-			apid_for_periph[ppid] = (uint16_t)(apid + 1);
+-			break;
++			santoni_spmi_apid_for_ppid[ppid] = (uint16_t)(i + 1);
++			return i;
+ 		}
+ 	}
++	return -1;
++}
++
++static int
++santoni_spmi_owner_locked(int apid)
++{
++	if (apid < 0 || apid >= SPMI_APID_MAX) {
++		return -1;
++	}
++	if (!santoni_spmi_cnfg) {
++		santoni_spmi_cnfg = ml_io_map(SPMI_CNFG_PHYS, 0x2000);
++		if (!santoni_spmi_cnfg) {
++			return -1;
++		}
++	}
++	return (int)(*(volatile uint32_t *)(santoni_spmi_cnfg + 0x700u + 4u * (uint32_t)apid) & 7u);
++}
+ 
++static bool
++santoni_spmi_read_sid_locked(uint8_t sid, uint16_t addr, uint8_t *out)
++{
++	int apid = santoni_spmi_find_apid_locked(sid, addr);
+ 	if (apid < 0) {
+ 		return false;
+ 	}
+-	if (!observers[apid]) {
+-		observers[apid] = ml_io_map(SPMI_OBS_PHYS + 0x8000UL * (uint32_t)apid, 0x1000);
++	if (!santoni_spmi_observers[apid]) {
++		santoni_spmi_observers[apid] = ml_io_map(SPMI_OBS_PHYS + 0x8000UL * (uint32_t)apid, 0x1000);
++	}
++	vm_offset_t obs = santoni_spmi_observers[apid];
++	if (!obs) {
++		return false;
+ 	}
+-	vm_offset_t obs = observers[apid];
+-	if (!obs) return false;
+ 	*(volatile uint32_t *)(obs + 0x00) =
+ 	    SPMI_CMD_EXT_READL | ((uint32_t)(addr & 0xffU) << 4);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -3754,8 +3781,7 @@
+ 			if (status & SPMI_STATUS_ERROR) {
+ 				return false;
+ 			}
+-			*out = (uint8_t)(*(volatile uint32_t *)(obs + 0x18) &
+-			    0xffU);
++			*out = (uint8_t)(*(volatile uint32_t *)(obs + 0x18) & 0xffU);
+ 			return true;
+ 		}
+ 		santoni_udelay(1);
+@@ -3763,15 +3789,204 @@
+ 	return false;
+ }
+ 
++/* Restricted write path: ONLY PM8937 SID 0 RTC_ALARM DATA0..3 (0x6140..0x6143)
++ * and ONLY when hardware SPMI CNFG confirms APSS (EE 0) owns that APID. */
++static bool
++santoni_spmi_write_rtc_alarm_locked(uint16_t addr, uint8_t val)
++{
++	if (addr < 0x6140u || addr > 0x6143u) {
++		return false;
++	}
++	int apid = santoni_spmi_find_apid_locked(0, addr);
++	if (apid < 0 || santoni_spmi_owner_locked(apid) != 0) {
++		return false;
++	}
++	if (!santoni_spmi_channels[apid]) {
++		santoni_spmi_channels[apid] = ml_io_map(SPMI_CHNLS_PHYS + 0x8000UL * (uint32_t)apid, 0x1000);
++	}
++	vm_offset_t ch = santoni_spmi_channels[apid];
++	if (!ch) {
++		return false;
++	}
++	*(volatile uint32_t *)(ch + 0x10) = (uint32_t)val;
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ch + 0x00) =
++	    SPMI_CMD_EXT_WRITEL | ((uint32_t)(addr & 0xffU) << 4);
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (int i = 0; i < 1000; i++) {
++		uint32_t status = *(volatile uint32_t *)(ch + 0x08);
++		if (status & SPMI_STATUS_DONE) {
++			return (status & SPMI_STATUS_ERROR) == 0;
++		}
++		santoni_udelay(1);
++	}
++	return false;
++}
++
++static bool
++santoni_spmi_read_sid(uint8_t sid, uint16_t addr, uint8_t *out)
++{
++	lck_mtx_lock(&santoni_spmi_lock);
++	bool ok = santoni_spmi_read_sid_locked(sid, addr, out);
++	lck_mtx_unlock(&santoni_spmi_lock);
++	return ok;
++}
++
++static int
++santoni_spmi_owner(uint8_t sid, uint16_t addr)
++{
++	lck_mtx_lock(&santoni_spmi_lock);
++	int apid = santoni_spmi_find_apid_locked(sid, addr);
++	int own = santoni_spmi_owner_locked(apid);
++	lck_mtx_unlock(&santoni_spmi_lock);
++	return own;
++}
++
+ /* Serializes lazy mappings and complete observer transactions between the
+  * independent button thread and touch-rail diagnostics. Never called in IRQ. */
+ static bool
+ santoni_spmi_read(uint16_t addr, uint8_t *out)
+ {
++	return santoni_spmi_read_sid(0, addr, out);
++}
++
++/* PM8937 wall clock (Bergamota 0245 layout): SID 0 RTC_RW 0x60 + RTC_ALARM 0x61. */
++#define UGG_RTC_CTRL            0x6046u
++#define UGG_RTC_READ            0x6048u
++#define UGG_RTC_ALARM_DATA      0x6140u
++#define UGG_RTC_ALARM_CTRL      0x6146u
++#define UGG_RTC_EN              0x80u
++#define UGG_RTC_T_MIN           1735689600ULL   /* 2025-01-01 */
++#define UGG_RTC_T_MAX           4102444800ULL   /* 2100-01-01 */
++#define UGG_RTC_T_FALLBACK      1796688000ULL   /* 2026-12-08 non-1970 floor */
++
++uint64_t santoni_rtc_get(void);
++void santoni_rtc_set(uint64_t unix_secs);
++void santoni_pmic_cpu_probe(void);
++
++static bool
++ugg_rtc_read32(uint16_t addr, uint32_t *out)
++{
++	uint8_t b[4];
++	for (uint16_t i = 0; i < 4; i++) {
++		if (!santoni_spmi_read_sid(0, (uint16_t)(addr + i), &b[i])) {
++			return false;
++		}
++	}
++	*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++	return true;
++}
++
++static bool
++ugg_rtc_raw(uint32_t *raw, uint8_t *ctrl_out)
++{
++	uint8_t ctrl = 0, b0 = 0;
++	if (!santoni_spmi_read_sid(0, UGG_RTC_CTRL, &ctrl)) {
++		return false;
++	}
++	if (ctrl_out) {
++		*ctrl_out = ctrl;
++	}
++	if (!(ctrl & UGG_RTC_EN)) {
++		return false;
++	}
++	for (int t = 0; t < 2; t++) {
++		if (!ugg_rtc_read32(UGG_RTC_READ, raw) || !santoni_spmi_read_sid(0, UGG_RTC_READ, &b0)) {
++			return false;
++		}
++		if (b0 == (uint8_t)*raw) {
++			return true;
++		}
++	}
++	return false;
++}
++
++uint64_t
++santoni_rtc_get(void)
++{
++	static bool told;
++	uint8_t ctrl = 0, actl = 0xffu;
++	uint32_t raw = 0, off = 0;
++	bool raw_ok = ugg_rtc_raw(&raw, &ctrl);
++	bool off_ok = raw_ok && santoni_spmi_read_sid(0, UGG_RTC_ALARM_CTRL, &actl) &&
++	    !(actl & UGG_RTC_EN) && ugg_rtc_read32(UGG_RTC_ALARM_DATA, &off);
++	uint64_t t = 0;
++	const char *src = "fallback";
++	if (off_ok) {
++		uint64_t cand = (uint64_t)raw + (uint64_t)off;
++		if (cand >= UGG_RTC_T_MIN && cand < UGG_RTC_T_MAX) {
++			t = cand;
++			src = "rtc+off";
++		}
++	}
++	if (t == 0 && raw_ok && (uint64_t)raw >= UGG_RTC_T_MIN && (uint64_t)raw < UGG_RTC_T_MAX) {
++		t = (uint64_t)raw;
++		src = "rtc_raw";
++	}
++	if (t == 0) {
++		t = UGG_RTC_T_FALLBACK + (raw_ok ? ((uint64_t)raw % 86400ULL) : 0ULL);
++	}
++	if (!told) {
++		told = true;
++		int own60 = santoni_spmi_owner(0, 0x6000u);
++		int own61 = santoni_spmi_owner(0, 0x6100u);
++		printf("UGG RTC: ctrl=%#x raw=%u actl=%#x off=%u own60=%d own61=%d src=%s -> %llu\n",
++		    ctrl, raw, actl, off, own60, own61, src, (unsigned long long)t);
++	}
++	return t;
++}
++
++void
++santoni_rtc_set(uint64_t unix_secs)
++{
++	uint32_t raw = 0, off = 0;
++	uint8_t actl = UGG_RTC_EN;
++	if (unix_secs < UGG_RTC_T_MIN || unix_secs >= UGG_RTC_T_MAX) {
++		return;
++	}
++	if (!ugg_rtc_raw(&raw, NULL) || unix_secs < (uint64_t)raw) {
++		return;
++	}
++	if (!santoni_spmi_read_sid(0, UGG_RTC_ALARM_CTRL, &actl) || (actl & UGG_RTC_EN) ||
++	    !ugg_rtc_read32(UGG_RTC_ALARM_DATA, &off)) {
++		return;
++	}
++	uint32_t want = (uint32_t)(unix_secs - (uint64_t)raw);
++	uint32_t diff = off > want ? off - want : want - off;
++	if (diff <= 2u) {
++		return;
++	}
++	bool ok = true;
+ 	lck_mtx_lock(&santoni_spmi_lock);
+-	bool ok = santoni_spmi_read_locked(addr, out);
++	for (uint16_t i = 0; i < 4 && ok; i++) {
++		ok = santoni_spmi_write_rtc_alarm_locked((uint16_t)(UGG_RTC_ALARM_DATA + i),
++		    (uint8_t)(want >> (8u * i)));
++	}
+ 	lck_mtx_unlock(&santoni_spmi_lock);
+-	return ok;
++	uint32_t back = 0;
++	ok = ok && ugg_rtc_read32(UGG_RTC_ALARM_DATA, &back) && back == want;
++	printf("UGG RTC: offset %u -> %u (raw=%u time=%llu)%s\n",
++	    off, want, raw, (unsigned long long)unix_secs, ok ? " ok" : " skipped/ro");
++}
++
++void
++santoni_pmic_cpu_probe(void)
++{
++	uint8_t ty = 0, sub = 0, st = 0, en = 0, rng = 0, vset = 0;
++	bool s5_ok = santoni_spmi_read_sid(1, 0x2004u, &ty) &&
++	    santoni_spmi_read_sid(1, 0x2005u, &sub) &&
++	    santoni_spmi_read_sid(1, 0x2008u, &st) &&
++	    santoni_spmi_read_sid(1, 0x2040u, &rng) &&
++	    santoni_spmi_read_sid(1, 0x2041u, &vset) &&
++	    santoni_spmi_read_sid(1, 0x2046u, &en);
++	int own_s5 = santoni_spmi_owner(1, 0x2000u);
++	printf("UGG PMIC S5: ok=%u type=%#x/%#x st=%#x en=%#x range=%#x vset=%#x own=%d\n",
++	    s5_ok ? 1u : 0u, ty, sub, st, en, rng, vset, own_s5);
++	uint8_t l5_en = 0, l5_v = 0, l10_en = 0, l10_v = 0;
++	bool l5_ok = santoni_spmi_read_sid(1, 0x4446u, &l5_en) && santoni_spmi_read_sid(1, 0x4441u, &l5_v);
++	bool l10_ok = santoni_spmi_read_sid(1, 0x4946u, &l10_en) && santoni_spmi_read_sid(1, 0x4941u, &l10_v);
++	printf("UGG PMIC SID1: L5(ok=%u en=%#x v=%#x) L10(ok=%u en=%#x v=%#x)\n",
++	    l5_ok ? 1u : 0u, l5_en, l5_v, l10_ok ? 1u : 0u, l10_en, l10_v);
+ }
+ 
+ /* One-line bring-up status for the boot console: rpm votes, PMIC read-back. */
+--- a/bsd/kern/sweet_amfi.c	2026-12-08 05:14:42.000000000 +0000
++++ b/bsd/kern/sweet_amfi.c	2026-12-08 06:38:42.066531300 +0000
+@@ -400,9 +400,10 @@
+ santoni_gpu_dyld_trace_begin(struct proc *process, unsigned phase)
+ {
+     if(!process || process!=current_proc() || phase>1)return 0;
+-    int renderer=0;
++    int renderer=0,dyld_trace=0;
+     PE_parse_boot_argn("santonigpu_renderer",&renderer,sizeof(renderer));
+-    if(renderer!=1)return 0;
++    PE_parse_boot_argn("santonigpu_dyld_trace",&dyld_trace,sizeof(dyld_trace));
++    if(renderer!=1 || dyld_trace!=1)return 0;
+     unsigned uid=proc_getuid(process);
+     if(phase && uid!=501)return 0;
+     unsigned index=phase?2u:uid==501?1u:0u;
+--- a/iokit/Kernel/arm/SweetCPU.cpp	2026-12-08 05:14:40.000000000 +0000
++++ b/iokit/Kernel/arm/SweetCPU.cpp	2026-12-08 06:38:41.874550600 +0000
+@@ -40,6 +40,53 @@
+ } __attribute__((aligned(64)));
+ static_assert(sizeof(sweet_cpu_reset_trace) == 64, "reset trace slot layout");
+ extern "C" sweet_cpu_reset_trace sweet_secondary_trace[SWEET_SMP_MAX_CPUS];
++extern "C" void santoni_pmic_cpu_probe(void);
++
++static void
++ugg_cpu_clock_probe(void)
++{
++	static const struct {
++		const char *name;
++		vm_offset_t apcs, pll;
++	} clocks[] = {
++		{ "c1",  0x0b011000, 0x0b016000 },
++		{ "c0",  0x0b111000, 0x0b116000 },
++		{ "cci", 0x0b1d1000, 0 },
++	};
++	for (unsigned i = 0; i < 3; i++) {
++		vm_offset_t apcs = ml_io_map(clocks[i].apcs, 0x1000);
++		vm_offset_t pll = clocks[i].pll ? ml_io_map(clocks[i].pll, 0x1000) : 0;
++		if (!apcs || (clocks[i].pll && !pll)) {
++			IOLog("UGG CPU CLK: %s map failed\n", clocks[i].name);
++			continue;
++		}
++		uint32_t cmd = *(volatile uint32_t *)(apcs + 0x50);
++		uint32_t cfg = *(volatile uint32_t *)(apcs + 0x54);
++		uint32_t mode = pll ? *(volatile uint32_t *)(pll + 0x00) : 0u;
++		uint32_t pll_l = pll ? *(volatile uint32_t *)(pll + 0x04) : 0u;
++		uint32_t pll_m = pll ? *(volatile uint32_t *)(pll + 0x08) : 0u;
++		uint32_t pll_n = pll ? *(volatile uint32_t *)(pll + 0x0c) : 0u;
++		uint32_t st = pll ? *(volatile uint32_t *)(pll + 0x1c) : 0u;
++		uint32_t src = (cfg >> 8) & 7u;
++		uint32_t hid = cfg & 31u;
++		uint32_t mhz = 0;
++		if (pll && src == 5u && pll_l) {
++			uint32_t pll_khz = pll_l * 19200u;
++			mhz = (hid >= 1u) ? (pll_khz * 2u / (hid + 1u) / 1000u) : (pll_khz / 1000u);
++		} else if (src == 4u) {
++			mhz = (hid >= 1u) ? (800000u * 2u / (hid + 1u) / 1000u) : 800u;
++		}
++		IOLog("UGG CPU CLK: %s cmd=%#x cfg=%#x src=%u hid=%u pll(mode=%#x L=%u M=%u N=%u st=%#x) est=%uMHz\n",
++		    clocks[i].name, cmd, cfg, src, hid, mode, pll_l, pll_m, pll_n, st, mhz);
++	}
++	vm_offset_t efuse = ml_io_map(0x000a4000, 0x1000);
++	if (efuse) {
++		uint32_t e0 = *(volatile uint32_t *)(efuse + 0x12c);
++		uint32_t e1 = *(volatile uint32_t *)(efuse + 0x130);
++		IOLog("UGG CPU EFUSE: 0xa412c=%#x 0xa4130=%#x\n", e0, e1);
++	}
++	santoni_pmic_cpu_probe();
++}
+ #endif
+ 
+ class SweetCPU;
+@@ -213,6 +260,7 @@
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
+ #if defined(SANTONI)
++	ugg_cpu_clock_probe();
+ 	int perf = 0;
+ 	(void)PE_parse_boot_argn("santoniperf", &perf, sizeof(perf));
+ 	if (perf) {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 05:14:43.000000000 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 06:38:41.899663300 +0000
+@@ -475,7 +475,7 @@
+ #endif /* !SANTONI */
+ 	/* Santoni's native 720p frame is smaller than the old 1080p bring-up. */
+ #if defined(SANTONI)
+-	uint32_t hz = 30;
++	uint32_t hz = 60;
+ #else
+ 	uint32_t hz = 10;
+ #endif
+@@ -489,6 +489,41 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++#if defined(SANTONI)
++	{
++		int mdp_probe = 1;
++		(void)PE_parse_boot_argn("ugg_mdp_probe", &mdp_probe, sizeof(mdp_probe));
++		if (mdp_probe == 1) {
++			volatile uint32_t *mdp = (volatile uint32_t *)ml_io_map(0x01a01000, 0x1000);
++			volatile uint32_t *ctl0 = (volatile uint32_t *)ml_io_map(0x01a02000, 0x1000);
++			volatile uint32_t *lm0 = (volatile uint32_t *)ml_io_map(0x01a45000, 0x1000);
++			volatile uint32_t *intf1 = (volatile uint32_t *)ml_io_map(0x01a6b000, 0x1000);
++			if (mdp && ctl0 && lm0 && intf1) {
++				IOLog("UGG MDP5: ver=%#x intf_sel=%#x ctl0(l0=%#x top=%#x flush=%#x) lm0(op=%#x out=%#x) intf1(te=%#x fmt=%#x line=%u)\n",
++				    mdp[0x000 / 4], mdp[0x010 / 4],
++				    ctl0[0x000 / 4], ctl0[0x014 / 4], ctl0[0x018 / 4],
++				    lm0[0x000 / 4], lm0[0x004 / 4],
++				    intf1[0x800 / 4], intf1[0x890 / 4], intf1[0x8b0 / 4]);
++			}
++			static const struct { const char *name; vm_offset_t phys; } pipes[] = {
++				{ "VIG0", 0x01a05000 },
++				{ "RGB0", 0x01a15000 },
++				{ "RGB1", 0x01a17000 },
++				{ "DMA0", 0x01a25000 },
++			};
++			for (unsigned pi = 0; pi < 4; pi++) {
++				volatile uint32_t *sp = (volatile uint32_t *)ml_io_map(pipes[pi].phys, 0x1000);
++				if (!sp) continue;
++				uint32_t src_sz = sp[0x00 / 4], out_sz = sp[0x0c / 4];
++				uint32_t src0 = sp[0x14 / 4], stride0 = sp[0x24 / 4];
++				uint32_t fmt = sp[0x30 / 4], unpack = sp[0x34 / 4], op = sp[0x38 / 4];
++				IOLog("UGG MDP5 %s: src_sz=%#x out_sz=%#x addr=%#x stride=%#x fmt=%#x unpack=%#x op=%#x%s\n",
++				    pipes[pi].name, src_sz, out_sz, src0, stride0, fmt, unpack, op,
++				    src0 == (uint32_t)fPhys ? " [ACTIVE_SPLASH]" : "");
++			}
++		}
++	}
++#endif
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u panel stride %u %u-bpp at 0x%llx, frame stride %u, "
+ 	    "default surface %u, presented as %ux%u\n",
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp	2026-12-08 05:14:37.000000000 +0000
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp	2026-12-08 06:38:41.921733400 +0000
+@@ -10,6 +10,11 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++#if defined(SANTONI)
++extern "C" uint64_t santoni_rtc_get(void);
++extern "C" void santoni_rtc_set(uint64_t unix_secs);
++#endif
++
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+@@ -18,6 +23,10 @@
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++#if defined(SANTONI)
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++#endif
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+@@ -31,9 +40,28 @@
+ 	}
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
++#if defined(SANTONI)
++	publishResource("IORTC");
++#endif
+ 	return true;
+ }
+ 
++#if defined(SANTONI)
++long
++SweetPlatformExpert::getGMTTimeOfDay(void)
++{
++	return (long)santoni_rtc_get();
++}
++
++void
++SweetPlatformExpert::setGMTTimeOfDay(long secs)
++{
++	if (secs > 0) {
++		santoni_rtc_set((uint64_t)secs);
++	}
++}
++#endif
++
+ const char *
+ SweetPlatformExpert::deleteList(void)
+ {

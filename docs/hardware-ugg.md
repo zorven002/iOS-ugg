@@ -23,7 +23,7 @@ Hardware measurements collected from live device tree (`/sys/firmware/devicetree
 | Upper DRAM Bank (`/proc/iomem`) | `0x8ea00000` – `0xffffffff` (1,814 MiB) | Ends at 4 GiB (`0xffffffff`); `0xf1100000..0xffffffff` holds Linux CMA/qseecom reserved blocks |
 | `splash_region` | `0x90000000`, 20 MiB | Continuous splash framebuffer |
 | Active Panel Framebuffer | `0x90001000`, `720×1280`, stride `2160`, 24-bpp BGR | MIPI DSI panel (e.g. `hx_otm1901a`) |
-| XNU `PHYS_BASE` / `MEM_SIZE` | `0x98000000` / up to `0x58000000` (**1,408 MiB**) | Clear of all carve-outs & `0xf1100000` reserved tail; fits 8-page `_bootstrap_pagetables` (`640 MiB` default when running unpatched GPU `SGPU_DMA_END=0xc0000000`) |
+| XNU `PHYS_BASE` / `MEM_SIZE` | `0x98000000` / up to `0x58000000` (**1,408 MiB**) + Low Bank `0x10000000` up to **1,866 MiB** (`3,274 MiB` total) | Upper bank clear of carve-outs & `0xf1100000` tail; `0254` adds Low Bank via `/chosen/dram-low-{base,size}` skipping the `[0x84a00000, 0x98000000)` XPU hole |
 
 ## Storage & Partition Layout (64 GB eMMC)
 

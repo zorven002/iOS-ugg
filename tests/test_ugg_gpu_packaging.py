@@ -129,7 +129,7 @@ class TestUggGpuPackaging(unittest.TestCase):
 
     def test_gpu_cmdline_length_under_shim_limit(self):
         base = (
-            "debug=0x14e serial=3 disable_kprintf_output=0 sweetfb_native=1 "
+            "debug=0x14e serial=3 disable_kprintf_output=0 "
             "sweetfb_noconsole=1 sweetfb_hz=30 sweetlog=1 sweetfb_stayon=1 "
             "sweethidtest=0 santonirpm=0 santoni_varfix=1 cpus=4 sweetcpufreq=0 "
             "sweetbattery=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 "

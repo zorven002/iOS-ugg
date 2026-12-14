@@ -1,0 +1,363 @@
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index d84cd3a..646cf2b 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4008,9 +4008,9 @@ santoni_pmic_report(void)
+ 
+ 	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+ 		uint8_t en = 0, range = 0, vset = 0;
+-		bool ok = santoni_spmi_read(rails[i].base | 0x46, &en) &&
+-		    santoni_spmi_read(rails[i].base | 0x40, &range) &&
+-		    santoni_spmi_read(rails[i].base | 0x41, &vset);
++		bool ok = santoni_spmi_read_sid(1, rails[i].base | 0x46, &en) &&
++		    santoni_spmi_read_sid(1, rails[i].base | 0x40, &range) &&
++		    santoni_spmi_read_sid(1, rails[i].base | 0x41, &vset);
+ 		if (ok) {
+ 			printf("SANTONI PMIC: %s en=%#x (%s) range=%#x "
+ 			    "vset=%#x\n", rails[i].name, en,
+@@ -5466,10 +5466,11 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 	int last_y[10] = {0};
+ 	unsigned int tick = 0, nack = 0, bad = 0, reports = 0;
+ 
++	int diag_log = 0;
++	PE_parse_boot_argn("santonidiaglog", &diag_log, sizeof(diag_log));
+ 	for (;;) {
+-		/* One-line status every 2 s: a single photo of the boot
+-		 * console shows exactly where the touch bring-up stands. */
+-		if ((tick % 200) == 0) {
++		/* One-line status every 2 s: gated behind santonidiaglog after initial line. */
++		if ((tick % 200) == 0 && (tick == 0 || diag_log != 0)) {
+ 			printf("SANTONI DIAG: rpm ch=%d open=%d L10=%d L5=%d "
+ 			    "rxst=%u fifo h/t=%u,%u pmicL5=%02x pmicL10=%02x "
+ 			    "probe=%d nack=%u bad=%u rep=%u\n",
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+index ee7c51c..75c3b41 100644
+--- a/bsd/dev/ugg_wcnss.c
++++ b/bsd/dev/ugg_wcnss.c
+@@ -4577,7 +4577,13 @@ ugg_wifi_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ 		in_len = rq->req_len;
+ 		in_val = rq->req_val;
+ 	}
+-	bool trace = (ioctl_dbg < 24u);
++	static int wcnss_log = -1;
++	if (wcnss_log < 0) {
++		int v = 0;
++		PE_parse_boot_argn("uggwcnss_log", &v, sizeof(v));
++		wcnss_log = v ? 1 : 0;
++	}
++	bool trace = (wcnss_log != 0 && ioctl_dbg < 24u);
+ 	if (trace) {
+ 		ioctl_dbg++;
+ 		printf("UGG WCNSS: if_ioctl enter cmd=0x%lx t=%u\n", cmd, rtype);
+@@ -4667,8 +4673,8 @@ out:
+ 		} else {
+ 			logit = true;
+ 		}
+-		if (ret != 0 && ret != EOPNOTSUPP) logit = true;
+-		if (logit) {
++		if (wcnss_log && ret != 0 && ret != EOPNOTSUPP) logit = true;
++		if (wcnss_log && logit) {
+ 			printf("UGG WCNSS: a8211 %s t=%u in_len=%u val=%u -> %d\n",
+ 			    cmd == SIOCGA8211 ? "GET" : "SET", rtype, in_len, in_val, (int)ret);
+ 		}
+@@ -5487,12 +5493,16 @@ ugg_wifi_run_stage45(const struct ugg_smd_chan *wlan_ch)
+ 			busy_burst = 0u;
+ 			ticks++;
+ 			if (ticks == 10000u || (ticks % 30000u) == 0u) {
+-				printf("UGG WCNSS: en0 st=%u enc=%u ip=%u rxl=%llu rxh=%llu txl=%llu txh=%llu eth_rx=%llu eth_tx=%llu err=%llu\n",
+-				    (unsigned)wf->state, wf->data_encrypted ? 1u : 0u, wf->ip_configured ? 1u : 0u,
+-				    (unsigned long long)wf->cnt_rxl, (unsigned long long)wf->cnt_rxh,
+-				    (unsigned long long)wf->cnt_txl, (unsigned long long)wf->cnt_txh,
+-				    (unsigned long long)wf->cnt_rx_eth, (unsigned long long)wf->cnt_tx_eth,
+-				    (unsigned long long)wf->cnt_dxe_err);
++				int wlog = 0;
++				PE_parse_boot_argn("uggwcnss_log", &wlog, sizeof(wlog));
++				if (wlog) {
++					printf("UGG WCNSS: en0 st=%u enc=%u ip=%u rxl=%llu rxh=%llu txl=%llu txh=%llu eth_rx=%llu eth_tx=%llu err=%llu\n",
++					    (unsigned)wf->state, wf->data_encrypted ? 1u : 0u, wf->ip_configured ? 1u : 0u,
++					    (unsigned long long)wf->cnt_rxl, (unsigned long long)wf->cnt_rxh,
++					    (unsigned long long)wf->cnt_txl, (unsigned long long)wf->cnt_txh,
++					    (unsigned long long)wf->cnt_rx_eth, (unsigned long long)wf->cnt_tx_eth,
++					    (unsigned long long)wf->cnt_dxe_err);
++				}
+ 			}
+ 			ugg_wcnss_sleep_ms(1);
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cfa1596..ddbac08 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -172,6 +172,7 @@ public:
+ 	uint32_t      fBootSrc, fBootStride;
+ 	uint32_t      fBootFmt, fBootUnpack;
+ 	bool          fMdp5Rgb0;
++	bool          fScanDirect;
+ 	bool          directPresent(const uint8_t *rec);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -442,6 +443,7 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: MDP VIG0 src %#x stride %u (boot), direct scanout ready\n",
+ 		    fBootSrc, fBootStride);
+ 		sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++		sweet_scanout_pool_init(fWidth, fHeight);
+ 		vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+ 		for (int i = 0; i < 2; i++) {
+ 			fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+@@ -560,6 +562,7 @@ AppleCLCD::start(IOService *provider)
+ 					sweet_cons_fb = this;
+ 					sweet_console_show_hook = sweet_cons_show;
+ 					sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++		sweet_scanout_pool_init(fWidth, fHeight);
+ 					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x)\n",
+ 					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt);
+ 				}
+@@ -698,11 +701,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		if (fb->fBpp == 3 && (fb->fFlip[0] == NULL || fb->fLastVA == NULL)) {
+-			/* santoni/ugg: present() already copied pixels (to 24-bpp
+-			 * panel DRAM or the MDP5 back-flip buffer) before returning.
+-			 * Release IOSurface holds immediately unless MDP is directly
+-			 * scanning out of the client IOSurface (fLastVA != NULL). */
++		if (fb->fBpp == 3 && !fb->fScanDirect) {
++			/* present()/flipFrom() copied pixels to panel DRAM or fFlip[];
++			 * release new holds immediately and retire any prior direct
++			 * scanout hold on the following vsync. */
++			IOLockLock(fb->fLock);
++			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(fb->fRetireHold));
++			bzero(fb->fShowHold, sizeof(fb->fShowHold));
++			IOLockUnlock(fb->fLock);
+ 			sweet_hold_set(taken, false);
+ 		} else {
+ 			IOLockLock(fb->fLock);
+@@ -1250,6 +1256,7 @@ AppleCLCD::flipBack(void)
+ void
+ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ {
++	fScanDirect = false;
+ 	uint8_t *dst = backBuffer();
+ 	if (srcStride == fRowBytes) {
+ 		memcpy(dst, src, (size_t)fRowBytes * fHeight);
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 2325f8c..8829b87 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -196,6 +196,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSAssertDrop:
+ 	case kAKSAssertConsume:
+ 	case kAKSUnloadSessionBags:
++	case 8:     /* kAKSLockDevice / state assertion no-op on unlocked dev node */
++	case 32:    /* kAKSConfigBackoff / unlock policy query no-op */
+ 		args->scalarOutputCount = 0;
+ 		break;
+ 	case kAKSNotifyStateSet:
+@@ -237,11 +239,15 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ 
+ 	static int aks_log_all = -1;
++	static uint32_t aks_err_logged;
+ 	if (aks_log_all < 0) {
+ 		aks_log_all = 0;
+ 		PE_parse_boot_argn("sweetakslog", &aks_log_all, sizeof(aks_log_all));
+ 	}
+-	if (aks_log_all || (selector != kAKSGetDeviceState && selector != kAKSGetExtDeviceState) || ret != kIOReturnSuccess) {
++	if (aks_log_all || (ret != kIOReturnSuccess && aks_err_logged < 8u)) {
++		if (ret != kIOReturnSuccess) {
++			aks_err_logged++;
++		}
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 20b0a5f..caa2c8a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -96,12 +96,16 @@ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+-/* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+-#define SWEET_SCANOUT_SLOT      (16u << 20)
++/* Pre-allocated MDP5 scanout pool: 6 contiguous 720x1280 @ 3072-stride buffers (22.5 MiB)
++ * allocated once at boot so runtime allocations never trigger vm_page_find_contiguous(). */
+ #define SWEET_SCANOUT_SLOTS     6
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
++static bool     sweet_scanout_pool_inited;
++static IOBufferMemoryDescriptor *sweet_scanout_pool[SWEET_SCANOUT_SLOTS];
++static uint64_t sweet_scanout_pool_pa[SWEET_SCANOUT_SLOTS];
++static uint32_t sweet_scanout_slot_bytes;
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -112,24 +116,66 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
++void
++sweet_scanout_pool_init(uint32_t width, uint32_t height)
++{
++	if (sweet_scanout_pool_inited || width == 0 || height == 0) {
++		return;
++	}
++	sweet_scanout_pool_inited = true;
++	int on = 1;
++	PE_parse_boot_argn("sweetfb_direct", &on, sizeof(on));
++	sweet_scanout_enabled = on ? 1 : 0;
++	if (!sweet_scanout_enabled) {
++		return;
++	}
++	uint64_t row = ((uint64_t)width * 4u + 255u) & ~255ull;
++	uint64_t sz = round_page(row * height);
++	if (sz == 0 || sz > (16ull << 20)) {
++		return;
++	}
++	sweet_scanout_slot_bytes = (uint32_t)sz;
++	uint32_t ready = 0;
++	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
++		IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++		    sz, 0x00000000fffff000ull);
++		if (cmem == NULL || cmem->getLength() < sz) {
++			if (cmem != NULL) {
++				cmem->release();
++			}
++			break;
++		}
++		uint64_t pa = cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++		if (pa == 0 || pa + sz > 0x100000000ull) {
++			cmem->release();
++			break;
++		}
++		bzero(cmem->getBytesNoCopy(), sz);
++		sweet_scanout_pool[i] = cmem;
++		sweet_scanout_pool_pa[i] = pa;
++		ready++;
++	}
++	IOLog("SWEET SURF: scanout pool ready %u/%u x %u bytes\n",
++	    ready, SWEET_SCANOUT_SLOTS, sweet_scanout_slot_bytes);
++}
++
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+ 	if (sweet_scanout_enabled < 0) {
+ 		int on = 1;
+ 		PE_parse_boot_argn("sweetfb_direct", &on, sizeof(on));
+-		sweet_scanout_enabled = on;
++		sweet_scanout_enabled = on ? 1 : 0;
+ 	}
+-	if (!sweet_scanout_enabled || s->bytesPerElement != 4 || s->planeCount > 1 ||
+-	    s->elementWidth != 1 || s->elementHeight != 1 || s->allocSize > SWEET_SCANOUT_SLOT) {
++	if (!sweet_scanout_enabled || sweet_scanout_slot_bytes == 0 ||
++	    s->bytesPerElement != 4 || s->planeCount > 1 ||
++	    s->elementWidth != 1 || s->elementHeight != 1 ||
++	    s->allocSize == 0 || s->allocSize > sweet_scanout_slot_bytes) {
+ 		return false;
+ 	}
+-	for (int i = 0; i < 2; i++) {
+-		if (sweet_scanout_w[i] && s->width == sweet_scanout_w[i] && s->height == sweet_scanout_h[i]) {
+-			return true;
+-		}
+-	}
+-	return false;
++	return sweet_scanout_w[0] && s->width == sweet_scanout_w[0] && s->height == sweet_scanout_h[0];
+ }
+ 
+ static int
+@@ -138,7 +184,7 @@ sweet_scanout_alloc_slot(void)
+ 	int slot = -1;
+ 	IOLockLock(sweet_surface_lock);
+ 	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
+-		if (!(sweet_scanout_used & (1u << i))) {
++		if (sweet_scanout_pool[i] != NULL && !(sweet_scanout_used & (1u << i))) {
+ 			sweet_scanout_used |= 1u << i;
+ 			slot = i;
+ 			break;
+@@ -865,25 +911,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+ 		if (slot >= 0) {
+-			/*
+-			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
+-			 * bypassed). A raw physical window outside the kernel's RAM maps as
+-			 * Device memory, where bzero/memcpy take alignment faults.
+-			 */
+-			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-			    s->allocSize, 0x00000000fffff000ull);
+-			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+-			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
+-				cmem->release();
+-				cmem = NULL;
+-			}
+-			if (cmem != NULL) {
+-				OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+-			}
+-			s->memory = cmem;
+-			if (s->memory != NULL) {
+-				s->scanoutPhys = pa;
++			IOBufferMemoryDescriptor *cmem = sweet_scanout_pool[slot];
++			if (cmem != NULL &&
++			    (uint64_t)OSAddAtomic64(s->allocSize,
++			    (volatile SInt64 *)&sweet_surface_wired) + s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++				cmem->retain();
++				s->memory = cmem;
++				s->scanoutPhys = sweet_scanout_pool_pa[slot];
+ 				s->scanoutSlot = slot;
+ 				s->mapCache = kIOMapDefaultCache;
+ 				uintptr_t va = s->kernelAddress();
+@@ -894,6 +928,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 					ret = kIOReturnNoResources;
+ 				}
+ 			} else {
++				if (cmem != NULL) {
++					OSAddAtomic64(-(SInt64)s->allocSize,
++					    (volatile SInt64 *)&sweet_surface_wired);
++				}
+ 				sweet_scanout_free_slot(slot);
+ 			}
+ 		}
+@@ -1480,7 +1518,7 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		ref->released = true;
+ 		ref->detached = false;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
+-			if (fZombies->getCount() > 256) {
++			if (fZombies->getCount() > 64) {
+ 				fZombies->removeObject(0);
+ 			}
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 1995be9..79727e9 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -79,6 +79,7 @@ SweetSurface *sweet_surface_create_buffer(uint32_t width, uint32_t height,
+  * directly. The framebuffer sets the full-screen geometry it can scan out.
+  */
+ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2);
++void sweet_scanout_pool_init(uint32_t width, uint32_t height);
+ 
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 49aceab..48d6e83 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -573,7 +573,13 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
+-	if (was != down) {
++	static int hid_log = -1;
++	if (hid_log < 0) {
++		int v = 0;
++		PE_parse_boot_argn("sweethidlog", &v, sizeof(v));
++		hid_log = v ? 1 : 0;
++	}
++	if (hid_log && was != down) {
+ 		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+ 		    fEdge[finger] ? " edge" : "");
+ 	}

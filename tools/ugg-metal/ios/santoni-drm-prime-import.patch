@@ -1,0 +1,24 @@
+ugg Metal: IOSurface import for Metal textures over the santoni transport.
+
+air_metal.c (rwa_texture_from_surface) imports an IOSurface the way freedreno imports any shared
+buffer: WINSYS_HANDLE_TYPE_FD with the surface's ID as the "file descriptor", which freedreno turns
+into drmPrimeFDToHandle(). santoni's facade answered that with EOPNOTSUPP; 0255 already has the
+kernel request behind it (SG_GFX_IMPORT_SURFACE, used by the EAGL path in gles.c), so the Metal
+path asks for the same thing. Write access is asked for: a Metal drawable is rendered into.
+
+--- a/tools/santoni-graphics/drm.c
++++ b/tools/santoni-graphics/drm.c
+@@ -172,5 +172,12 @@
+ int drmPrimeHandleToFD(int fd,uint32_t h,uint32_t flags,int *out)
+ {(void)h;(void)flags;(void)out;return unsupported(fd);}
+ int drmPrimeFDToHandle(int fd,int prime,uint32_t *out)
+-{(void)prime;(void)out;return unsupported(fd);}
++{
++    /* (ugg Metal) prime is an IOSurface ID (air_metal.c rwa_texture_from_surface) */
++    uint32_t name=0;
++    if(prime<=0 || !out)return result(-EINVAL);
++    if(!sgfx_drm_import_iosurface(fd,(uint32_t)prime,SGFX_WRITE,&name) || !name)
++        return result(live(fd)?-ENOENT:-EBADF);
++    *out=name;return 0;
++}
+ int drmSyncobjCreate(int fd,uint32_t flags,uint32_t *out)

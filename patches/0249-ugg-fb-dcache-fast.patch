@@ -1,0 +1,195 @@
+From: Agent <agent@local>
+Subject: [PATCH 0249] ugg/fb: release 24bpp IOSurface holds immediately, 16px stp blitter, 4x unrolled dcache
+
+On SANTONI/UGG (24-bpp panel copy, fFlip[0] == NULL), AppleCLCD::present()
+copies all pixels synchronously to panel DRAM (0x90001000) + dsb sy. Keeping
+taken[] in fShowHold/fRetireHold locked backboardd's 2-surface swapchain as
+IOSurfaceIsInUse for 2 extra VSyncs (33.3 ms), hard-capping UI animations to
+~26 fps even when render+readback finished in ~16 ms. Release taken[] right
+after present() completes, upgrade sweet_bgra_to_bgr24() to 16-pixel ARM64
+stp WC bursts with per-300-swap SWEET FB PROF timing, and 4x-unroll
+sweet_dcache_clean/sweet_dcache_flush with cached DminLine.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -617,10 +617,18 @@
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		IOLockLock(fb->fLock);
+-		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+-		memcpy(fb->fShowHold, taken, sizeof(taken));
+-		IOLockUnlock(fb->fLock);
++		if (fb->fBpp == 3 && fb->fFlip[0] == NULL) {
++			/* santoni/ugg: present() copied pixels synchronously to
++			 * 24-bpp panel DRAM + dsb sy. Release IOSurface holds
++			 * immediately so backboardd's 2-surface swapchain does
++			 * not stall 2 VSyncs (33 ms) waiting on IOSurfaceIsInUse. */
++			sweet_hold_set(taken, false);
++		} else {
++			IOLockLock(fb->fLock);
++			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
++			memcpy(fb->fShowHold, taken, sizeof(taken));
++			IOLockUnlock(fb->fLock);
++		}
+ 	}
+ 	sweet_schedule_vsync(fb, sender);
+ }
+@@ -720,6 +728,32 @@
+ 		 * BGR words: 691,200 MMIO stores per frame instead of 2,764,800 byte
+ 		 * stores. Use scalar registers; kernel code must not use NEON/FP. */
+ 		if (((uintptr_t)out & 7u) == 0 && ((uintptr_t)in & 7u) == 0) {
++			for (; x + 16 <= width; x += 16, out += 48) {
++				if (x + 48 < width) __builtin_prefetch(&in[x + 48], 0, 0);
++				const uint64_t *in64 = (const uint64_t *)(const void *)&in[x];
++				uint64_t v01 = in64[0], v23 = in64[1], v45 = in64[2], v67 = in64[3];
++				uint64_t v89 = in64[4], vab = in64[5], vcd = in64[6], vef = in64[7];
++				uint64_t p0 = v01 & 0x00ffffffull, p1 = (v01 >> 32) & 0x00ffffffull;
++				uint64_t p2 = v23 & 0x00ffffffull, p3 = (v23 >> 32) & 0x00ffffffull;
++				uint64_t p4 = v45 & 0x00ffffffull, p5 = (v45 >> 32) & 0x00ffffffull;
++				uint64_t p6 = v67 & 0x00ffffffull, p7 = (v67 >> 32) & 0x00ffffffull;
++				uint64_t p8 = v89 & 0x00ffffffull, p9 = (v89 >> 32) & 0x00ffffffull;
++				uint64_t pa = vab & 0x00ffffffull, pb = (vab >> 32) & 0x00ffffffull;
++				uint64_t pc = vcd & 0x00ffffffull, pd = (vcd >> 32) & 0x00ffffffull;
++				uint64_t pe = vef & 0x00ffffffull, pf = (vef >> 32) & 0x00ffffffull;
++				uint64_t q0 = p0 | (p1 << 24) | ((p2 & 0xffffull) << 48);
++				uint64_t q1 = (p2 >> 16) | (p3 << 8) | (p4 << 32) | ((p5 & 0xffull) << 56);
++				uint64_t q2 = (p5 >> 8) | (p6 << 16) | (p7 << 40);
++				uint64_t q3 = p8 | (p9 << 24) | ((pa & 0xffffull) << 48);
++				uint64_t q4 = (pa >> 16) | (pb << 8) | (pc << 32) | ((pd & 0xffull) << 56);
++				uint64_t q5 = (pd >> 8) | (pe << 16) | (pf << 40);
++				__asm__ volatile(
++				    "stp %0, %1, [%6]\n\t"
++				    "stp %2, %3, [%6, #16]\n\t"
++				    "stp %4, %5, [%6, #32]"
++				    :: "r"(q0), "r"(q1), "r"(q2), "r"(q3), "r"(q4), "r"(q5), "r"((uintptr_t)out)
++				    : "memory");
++			}
+ 			for (; x + 8 <= width; x += 8, out += 24) {
+ 				if (x + 64 < width) __builtin_prefetch(&in[x + 64], 0, 0);
+ 				const uint64_t *in64 = (const uint64_t *)(const void *)&in[x];
+@@ -1373,6 +1407,7 @@
+ 						IOLog("SWEET FB: direct-bgr24%s swap %u surface %u %ux%u bpr %u\n",
+ 						    fScalePanel ? "-scaled" : "", get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
+ 					}
++					uint64_t bt0 = mach_absolute_time();
+ 					if (fScalePanel) {
+ 						sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
+ 						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
+@@ -1380,6 +1415,21 @@
+ 						sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)(src + s->offset), s->bytesPerRow, fWidth, fHeight);
+ 					}
+ 					__asm__ volatile("dsb sy" ::: "memory");
++					{
++						static uint64_t prof_blit_ns;
++						static uint32_t prof_blit_n, prof_blit_tot;
++						uint64_t dt_ns = 0;
++						absolutetime_to_nanoseconds(mach_absolute_time() - bt0, &dt_ns);
++						prof_blit_ns += dt_ns;
++						prof_blit_n++;
++						prof_blit_tot++;
++						if (prof_blit_n >= 300u) {
++							IOLog("SWEET FB PROF: swaps=%u blit=%lluus\n",
++							    prof_blit_tot, (unsigned long long)(prof_blit_ns / (prof_blit_n * 1000ull)));
++							prof_blit_ns = 0;
++							prof_blit_n = 0;
++						}
++					}
+ 					s->release();
+ 					return;
+ 				}
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -559,24 +559,42 @@
+ void sweet_dcache_clean(vm_offset_t addr, unsigned length);
+ void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ 
+-static void
+-sweet_dcache_range(vm_offset_t addr, unsigned length, bool invalidate)
++static vm_offset_t
++sweet_dcache_line_size(void)
+ {
+-	uint64_t ctr;
+-	vm_offset_t line, end;
++	static vm_offset_t cached_line;
++	vm_offset_t line = cached_line;
++	if (line == 0) {
++		uint64_t ctr;
++		__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++		line = 4UL << ((ctr >> 16) & 0xf);              /* DminLine */
++		cached_line = line;
++	}
++	return line;
++}
+ 
++void
++sweet_dcache_clean(vm_offset_t addr, unsigned length)
++{
+ 	if (length == 0) {
+ 		__builtin_arm_dsb(DSB_SY);
+ 		return;
+ 	}
+-	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
+-	line = 4UL << ((ctr >> 16) & 0xf);              /* DminLine */
+-	end = addr + length;
++	vm_offset_t line = sweet_dcache_line_size();
++	vm_offset_t va = addr & ~(line - 1);
++	vm_offset_t end = addr + length;
+ 	__builtin_arm_dsb(DSB_SY);
+-	for (vm_offset_t va = addr & ~(line - 1); va < end; va += line) {
+-		if (invalidate) {
+-			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
+-		} else {
++	if (line == 64UL) {
++		for (; va + 256UL <= end; va += 256UL) {
++			__asm__ volatile (
++			    "dc cvac, %0\n\tdc cvac, %1\n\tdc cvac, %2\n\tdc cvac, %3"
++			    :: "r"(va), "r"(va + 64UL), "r"(va + 128UL), "r"(va + 192UL) : "memory");
++		}
++		for (; va < end; va += 64UL) {
++			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
++		}
++	} else {
++		for (; va < end; va += line) {
+ 			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
+ 		}
+ 	}
+@@ -584,13 +602,29 @@
+ }
+ 
+ void
+-sweet_dcache_clean(vm_offset_t addr, unsigned length)
+-{
+-	sweet_dcache_range(addr, length, false);
+-}
+-
+-void
+ sweet_dcache_flush(vm_offset_t addr, unsigned length)
+ {
+-	sweet_dcache_range(addr, length, true);
++	if (length == 0) {
++		__builtin_arm_dsb(DSB_SY);
++		return;
++	}
++	vm_offset_t line = sweet_dcache_line_size();
++	vm_offset_t va = addr & ~(line - 1);
++	vm_offset_t end = addr + length;
++	__builtin_arm_dsb(DSB_SY);
++	if (line == 64UL) {
++		for (; va + 256UL <= end; va += 256UL) {
++			__asm__ volatile (
++			    "dc civac, %0\n\tdc civac, %1\n\tdc civac, %2\n\tdc civac, %3"
++			    :: "r"(va), "r"(va + 64UL), "r"(va + 128UL), "r"(va + 192UL) : "memory");
++		}
++		for (; va < end; va += 64UL) {
++			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
++		}
++	} else {
++		for (; va < end; va += line) {
++			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
+ }

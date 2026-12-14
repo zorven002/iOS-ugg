@@ -8,24 +8,41 @@
 #      into /usr/local/lib/santoni-gpu-ui/<sha256>/, creates the stable loader symlink for SpringBoard
 #      CoreImage CPU injection, and wires DYLD_INSERT_LIBRARIES in com.apple.backboardd.plist
 #   6. Optional --disable-gpu: restores com.apple.backboardd.plist from backup (clean CPU fallback)
+#   7. Optional --metal-dir DIR: installs libugg.air.dylib, libugg.metal.dylib, libugg.metal-loader.dylib,
+#      and ugg_metal_test into /usr/local/lib/ugg-metal/ and /usr/local/bin/
+#   8. Optional --ipa-installer-dir DIR: installs ipainstall, com.ugg.apps.plist, and IPAInstaller.app
+#   9. Optional --store-dir DIR: installs libugg.store.dylib, ugg_store_test, and /usr/local/etc/ugg-storefront
+#  10. Optional --ipa-state FILE.zip: restores saved Data + AppGroup container zip alongside --ipa
 #
 # Usage:
-#   sudo bash scripts/patch_ugg_rootfs.sh /mnt/iosroot [--wallpapers] [--ipa APP.ipa] [--gpu-gles-dir DIR | --disable-gpu]
+#   sudo bash scripts/patch_ugg_rootfs.sh /mnt/iosroot [--wallpapers] [--ipa APP.ipa [--ipa-state STATE.zip]]
+#                                         [--gpu-gles-dir DIR | --disable-gpu] [--metal-dir DIR]
+#                                         [--ipa-installer-dir DIR] [--store-dir DIR]
 set -euo pipefail
 
-[[ $# -ge 1 ]] || { echo "Usage: $0 MOUNTED_ROOT [--wallpapers] [--ipa APP.ipa] [--gpu-gles-dir DIR | --disable-gpu]" >&2; exit 2; }
+[[ $# -ge 1 ]] || { echo "Usage: $0 MOUNTED_ROOT [--wallpapers] [--ipa APP.ipa [--ipa-state STATE.zip]] [--gpu-gles-dir DIR | --disable-gpu] [--metal-dir DIR] [--ipa-installer-dir DIR] [--store-dir DIR]" >&2; exit 2; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UGG_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="$(realpath "$1")"; shift
 DO_WALLPAPERS=0
 IPA_PATH=""
+IPA_STATE=""
 GPU_GLES_DIR=""
+METAL_DIR=""
+IPA_INSTALLER_DIR=""
+STORE_DIR=""
 DISABLE_GPU=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --wallpapers)   DO_WALLPAPERS=1; shift ;;
-        --ipa)          IPA_PATH="$(realpath "$2")"; shift 2 ;;
-        --gpu-gles-dir) GPU_GLES_DIR="$(realpath "$2")"; shift 2 ;;
-        --disable-gpu)  DISABLE_GPU=1; shift ;;
+        --wallpapers)        DO_WALLPAPERS=1; shift ;;
+        --ipa)               IPA_PATH="$(realpath "$2")"; shift 2 ;;
+        --ipa-state)         IPA_STATE="$(realpath "$2")"; shift 2 ;;
+        --gpu-gles-dir)      GPU_GLES_DIR="$(realpath "$2")"; shift 2 ;;
+        --metal-dir)         METAL_DIR="$(realpath "$2")"; shift 2 ;;
+        --ipa-installer-dir) IPA_INSTALLER_DIR="$(realpath "$2")"; shift 2 ;;
+        --store-dir)         STORE_DIR="$(realpath "$2")"; shift 2 ;;
+        --disable-gpu)       DISABLE_GPU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -93,6 +110,92 @@ mg_dir = os.path.join(
 os.makedirs(mg_dir, exist_ok=True)
 os.chmod(mg_dir, 0o777)
 print("Ensured mobilegestaltcache/Library/Caches writable (0777):", os.listdir(mg_dir))
+
+# 2d. Disable verified crash-looping / high-overhead non-applicable daemons idempotently
+DISABLED_DAEMONS = (
+    "com.apple.lskdd.plist",
+    "com.apple.fairplayd.H2.plist",
+    "com.apple.fairplaydeviceidentityd.plist",
+    "com.apple.wifip2pd.plist",
+    "com.apple.voicemail.vmd.plist",
+    "com.apple.sirittsd.plist",
+    "com.apple.siriactionsd.plist",
+    "com.apple.siriinferenced.plist",
+    "com.apple.siriknowledged.plist",
+    "com.apple.DumpBasebandCrash.plist",
+    "com.apple.OTACrashCopier.plist",
+    "com.apple.ProxiedCrashCopier.ProxyingDevice.plist",
+    "com.apple.analyticsd.plist",
+    "com.apple.osanalytics.osanalyticshelper.plist",
+    "com.apple.rtcreportingd.plist",
+    "com.apple.signpost.signpost_reporter.plist",
+    "com.apple.crash_mover.plist",
+    "com.apple.crashreportcopymobile.plist",
+    "com.apple.hangreporter.plist",
+    "com.apple.mediaanalysisd.plist",
+    "com.apple.mediaanalysisd.service.plist",
+    "com.apple.photoanalysisd.plist",
+    "com.apple.triald.plist",
+    "com.apple.wifianalyticsd.plist",
+)
+ld_dir = os.path.join(root, "System/Library/LaunchDaemons")
+xpc_cache_path = os.path.join(root, "System/Library/xpc/launchd.plist")
+xpc_cache = None
+if os.path.isfile(xpc_cache_path):
+    xpc_bak = xpc_cache_path + ".ugg-cpu.orig"
+    if not os.path.exists(xpc_bak):
+        import shutil
+        shutil.copy2(xpc_cache_path, xpc_bak)
+    xpc_cache = plistlib.load(open(xpc_cache_path, "rb"))
+
+disabled_db_dir = os.path.join(root, "private/var/db/com.apple.xpc.launchd")
+os.makedirs(disabled_db_dir, exist_ok=True)
+os.chown(disabled_db_dir, 0, 0)
+disabled_db_path = os.path.join(disabled_db_dir, "disabled.plist")
+disabled_db = plistlib.load(open(disabled_db_path, "rb")) if os.path.isfile(disabled_db_path) else {}
+
+trimmed = 0
+xpc_daemons = xpc_cache.get("LaunchDaemons") if isinstance(xpc_cache, dict) else None
+for name in DISABLED_DAEMONS:
+    p = os.path.join(ld_dir, name)
+    label = None
+    if os.path.isfile(p):
+        bak = p + ".ugg-cpu.orig"
+        if not os.path.exists(bak):
+            import shutil
+            shutil.copy2(p, bak)
+        st = os.stat(p)
+        d = plistlib.load(open(p, "rb"))
+        label = d.get("Label")
+        if d.get("Disabled") is not True:
+            d["Disabled"] = True
+            with open(p, "wb") as f:
+                plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+            os.chown(p, st.st_uid, st.st_gid)
+            os.chmod(p, st.st_mode & 0o7777)
+            trimmed += 1
+    ios_key = f"/System/Library/LaunchDaemons/{name}"
+    if isinstance(xpc_daemons, dict) and isinstance(xpc_daemons.get(ios_key), dict):
+        if xpc_daemons[ios_key].get("Disabled") is not True:
+            xpc_daemons[ios_key]["Disabled"] = True
+            trimmed += 1
+    if not label:
+        label = name[:-6] if name.endswith(".plist") else name
+    if disabled_db.get(label) is not True:
+        disabled_db[label] = True
+        trimmed += 1
+
+if isinstance(xpc_cache, dict) and trimmed:
+    with open(xpc_cache_path, "wb") as f:
+        plistlib.dump(xpc_cache, f, fmt=plistlib.FMT_BINARY)
+    os.chown(xpc_cache_path, 0, 0)
+    os.chmod(xpc_cache_path, 0o644)
+
+with open(disabled_db_path, "wb") as f:
+    plistlib.dump(disabled_db, f, fmt=plistlib.FMT_BINARY)
+os.chown(disabled_db_path, 0, 0)
+os.chmod(disabled_db_path, 0o644)
+print(f"Disabled {len(DISABLED_DAEMONS)} unused/crash-looping LaunchDaemons ({trimmed} updates)")
 PYEOF
 
 if [[ "$DO_WALLPAPERS" -eq 1 ]]; then
@@ -238,6 +341,16 @@ for f in glob.glob(os.path.join(root, "private/var/**/*.csstore"), recursive=Tru
     print("Cleared LS cache:", os.path.relpath(f, root))
 print(f"Installed /Applications/{app_name} from {os.path.basename(ipa)}")
 PYEOF
+    # If ugg-adhoc-sign is built, re-sign the installed bundle with entitlements (AppGroup/Keychain/iCloud)
+    if [[ -f "$UGG_REPO/tools/ugg-ipa/ugg_ipa_tool.py" ]]; then
+        SIGN_EXTRA=()
+        [[ -n "$IPA_STATE" ]] && SIGN_EXTRA=(--state "$IPA_STATE")
+        if python3 "$UGG_REPO/tools/ugg-ipa/ugg_ipa_tool.py" install "$ROOT" "$IPA_PATH" "${SIGN_EXTRA[@]}" 2>/dev/null; then
+            echo "Ad-hoc signed IPA with entitlements via tools/ugg-ipa/ugg_ipa_tool.py"
+        else
+            echo "Note: ugg-adhoc-sign not built yet; IPA installed unsigned (run bash tools/ugg-ipa/mk-host.sh for entitlement signing)"
+        fi
+    fi
 fi
 
 if [[ -n "$GPU_GLES_DIR" ]]; then
@@ -349,6 +462,63 @@ for rel in (
         os.chmod(p, 0o644)
         print(f"Restored {rel} from {os.path.basename(bak)}")
 PYEOF
+fi
+
+if [[ -n "$METAL_DIR" ]]; then
+    install -d -o 0 -g 0 -m 0755 "$ROOT/usr/local/lib/ugg-metal" "$ROOT/usr/local/bin" "$ROOT/usr/local/etc"
+    for f in libugg.air.dylib libugg.metal.dylib libugg.metal-loader.dylib; do
+        if [[ -f "$METAL_DIR/$f" ]]; then
+            install -o 0 -g 0 -m 0755 "$METAL_DIR/$f" "$ROOT/usr/local/lib/ugg-metal/$f"
+            echo "Installed /usr/local/lib/ugg-metal/$f"
+        fi
+    done
+    if [[ -f "$METAL_DIR/ugg_metal_test" ]]; then
+        install -o 0 -g 0 -m 0755 "$METAL_DIR/ugg_metal_test" "$ROOT/usr/local/bin/ugg_metal_test"
+        echo "Installed /usr/local/bin/ugg_metal_test"
+    fi
+    if [[ ! -f "$ROOT/usr/local/etc/ugg-metal-apps" ]]; then
+        printf '# Bundle IDs allowed to use UggMetalDevice (* = all installed apps; -ID excludes)\n*\n' > "$ROOT/usr/local/etc/ugg-metal-apps"
+        chown 0:0 "$ROOT/usr/local/etc/ugg-metal-apps"
+        chmod 0644 "$ROOT/usr/local/etc/ugg-metal-apps"
+    fi
+fi
+
+if [[ -n "$IPA_INSTALLER_DIR" ]]; then
+    install -d -o 0 -g 0 -m 0755 "$ROOT/usr/local/bin" "$ROOT/usr/local/share/ugg-apps" "$ROOT/Library/LaunchDaemons"
+    install -d -o 501 -g 501 -m 0755 "$ROOT/private/var/mobile/Library/UggInstall/queue" "$ROOT/private/var/mobile/Library/UggInstall/results"
+    if [[ -f "$IPA_INSTALLER_DIR/ipainstall" ]]; then
+        install -o 0 -g 0 -m 0755 "$IPA_INSTALLER_DIR/ipainstall" "$ROOT/usr/local/bin/ipainstall"
+        echo "Installed /usr/local/bin/ipainstall"
+    fi
+    if [[ -f "$IPA_INSTALLER_DIR/com.ugg.apps.plist" ]]; then
+        install -o 0 -g 0 -m 0644 "$IPA_INSTALLER_DIR/com.ugg.apps.plist" "$ROOT/Library/LaunchDaemons/com.ugg.apps.plist"
+        echo "Installed /Library/LaunchDaemons/com.ugg.apps.plist"
+    fi
+    if [[ -d "$IPA_INSTALLER_DIR/IPAInstaller.app" ]]; then
+        rm -rf "$ROOT/usr/local/share/ugg-apps/IPAInstaller.app" "$ROOT/Applications/IPAInstaller.app"
+        cp -a "$IPA_INSTALLER_DIR/IPAInstaller.app" "$ROOT/usr/local/share/ugg-apps/IPAInstaller.app"
+        cp -a "$IPA_INSTALLER_DIR/IPAInstaller.app" "$ROOT/Applications/IPAInstaller.app"
+        chown -R 0:0 "$ROOT/usr/local/share/ugg-apps/IPAInstaller.app" "$ROOT/Applications/IPAInstaller.app"
+        rm -f "$ROOT"/private/var/mobile/Library/Caches/com.apple.LaunchServices*.csstore 2>/dev/null || true
+        echo "Installed /usr/local/share/ugg-apps/IPAInstaller.app and /Applications/IPAInstaller.app"
+    fi
+fi
+
+if [[ -n "$STORE_DIR" ]]; then
+    install -d -o 0 -g 0 -m 0755 "$ROOT/usr/local/lib/ugg-store" "$ROOT/usr/local/bin" "$ROOT/usr/local/etc"
+    if [[ -f "$STORE_DIR/libugg.store.dylib" ]]; then
+        install -o 0 -g 0 -m 0755 "$STORE_DIR/libugg.store.dylib" "$ROOT/usr/local/lib/ugg-store/libugg.store.dylib"
+        echo "Installed /usr/local/lib/ugg-store/libugg.store.dylib"
+    fi
+    if [[ -f "$STORE_DIR/ugg_store_test" ]]; then
+        install -o 0 -g 0 -m 0755 "$STORE_DIR/ugg_store_test" "$ROOT/usr/local/bin/ugg_store_test"
+        echo "Installed /usr/local/bin/ugg_store_test"
+    fi
+    if [[ ! -f "$ROOT/usr/local/etc/ugg-storefront" ]]; then
+        printf '# Apple Storefront ID for AppStore/appstored (default US 143441-1,29)\n143441-1,29\n' > "$ROOT/usr/local/etc/ugg-storefront"
+        chown 0:0 "$ROOT/usr/local/etc/ugg-storefront"
+        chmod 0644 "$ROOT/usr/local/etc/ugg-storefront"
+    fi
 fi
 
 echo "Done! Unmount cleanly and run: fsck.hfsplus -f -y <iosroot.img>"

@@ -1,0 +1,25 @@
+Subject: [PATCH 0246] ugg/vm: cap SANTONI 39-bit compressor VA pool to 1x max_mem
+
+On 39-bit 4 KiB SANTONI (48 GiB total kernel VA, 24 GiB zones), XNU's
+XNU_TARGET_OS_OSX formula sets compressor_pool_size = 16 * max_mem:
+at >1024 MiB RAM (e.g. 1408-1664 MiB), zones (24 GiB) + compressor
+(22-26 GiB) + physmap (>2 GiB) exceeds 48 GiB VA in kmem_range_init()
+and halts with an early panic on the red/black boot console.
+
+Exclude ARM64_BOARD_CONFIG_SANTONI from the macOS 16x swap-sized branch
+so SANTONI falls through to the iOS/embedded branch (1x max_mem,
+compressor_pool_multiplier = 1), leaving ~18-20 GiB of free kernel VA
+for 1408-1664 MiB RAM configurations without requiring any boot-arg.
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -811,7 +811,7 @@ vm_compressor_set_size(void)
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {

@@ -1,0 +1,513 @@
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index d7a822e..18cd536 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -196,6 +196,53 @@ uint32_t CLIENT_FN sgpu_graphics_new(struct sgpu_graphics *c, uint64_t owner, ui
+ {
+     return sgpu_graphics_admitted(c,owner)?sgpu_graphics_allocate(c,bytes,flags,false):0;
+ }
++uint32_t CLIENT_FN sgpu_graphics_import(struct sgpu_graphics *c, uint64_t owner, uint32_t bytes,
++    uint32_t flags, const struct sgpu_graphics_memory *m)
++{
++    if (!sgpu_graphics_admitted(c,owner) || !m || !bytes || bytes>c->bo_bytes ||
++        (bytes&(SGPU_PAGE-1u)) || (flags!=SGPU_GRAPHICS_RO && flags!=SGPU_GRAPHICS_RW) ||
++        c->active || !c->next_handle || c->next_handle>=0x7fffffffu) return 0;
++    if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
++    uint32_t pages=bytes/SGPU_PAGE;
++    if (pages>c->va_pages-2u || m->pages!=pages || !m->va || ((uintptr_t)m->va&(SGPU_PAGE-1u)) ||
++        !m->pa || ((uintptr_t)m->pa&7u) || !m->cookie) return 0;
++    uintptr_t va_k=(uintptr_t)m->va,pa_k=(uintptr_t)m->pa;
++    uintptr_t length=(uintptr_t)pages*SGPU_PAGE,pa_length=(uintptr_t)pages*8u;
++    if (va_k>UINTPTR_MAX-length || pa_k>UINTPTR_MAX-pa_length ||
++        (va_k<pa_k+pa_length && pa_k<va_k+length)) return 0;
++    for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) if (c->bo[i].live) {
++        uintptr_t old=(uintptr_t)c->bo[i].memory.va,ob=(uintptr_t)c->bo[i].pages*SGPU_PAGE;
++        if (va_k<old+ob && old<va_k+length) return 0;
++    }
++    for (uint32_t i=0;i<pages;i++) {
++        uint64_t pa=m->pa[i];
++        if (!sgpu_dma_pa_allowed(pa) || c->ops.page_pa(c->ops.ctx,m,i)!=pa) return 0;
++    }
++    unsigned slot=0;while (slot<SGPU_GRAPHICS_BOS && c->bo[slot].live) slot++;
++    uint32_t first=sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1u,false);
++    if (slot==SGPU_GRAPHICS_BOS || first==c->va_pages) return 0;
++    uint32_t handle=c->next_handle++;
++    struct sgpu_graphics_bo *b=&c->bo[slot];
++    *b=(struct sgpu_graphics_bo){.memory=*m,.handle=handle,.bytes=bytes,.first=first,
++        .pages=pages,.physical=0,.flags=flags,.live=true,.imported=true};
++    sgpu_graphics_ht_insert(c,handle,slot);
++    for (uint32_t i=0;i<pages;i++) c->va_used[first+i]=1;
++    c->va_used[first+pages]=2;
++    c->ops.clean(c->ops.ctx,m->va,pages*SGPU_PAGE);
++    b->cleaned_once=true;
++    if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
++    uint32_t va=c->va_base+first*SGPU_PAGE,guard=va+pages*SGPU_PAGE;
++    b->exposed=true;
++    uint64_t attr=flags==SGPU_GRAPHICS_RO?CLIENT_PTE_RO:CLIENT_PTE_RW;
++    if (!c->ops.map(c->ops.ctx,va,m->pa,pages,attr,guard)) {
++        sgpu_graphics_fail(c,SG_GRAPHICS_MAP);return 0;
++    }
++    for (uint32_t i=0;i<pages;i++) if (c->ops.pte(c->ops.ctx,va+i*SGPU_PAGE)!=(m->pa[i]|attr)) {
++        sgpu_graphics_fail(c,SG_GRAPHICS_MAP);return 0;
++    }
++    if (c->ops.pte(c->ops.ctx,guard)) {sgpu_graphics_fail(c,SG_GRAPHICS_MAP);return 0;}
++    return handle;
++}
+ bool CLIENT_FN sgpu_graphics_info(const struct sgpu_graphics *c, uint64_t owner,
+     uint32_t handle, struct sgpu_graphics_range *out)
+ {
+@@ -211,17 +258,23 @@ static bool CLIENT_FN sgpu_graphics_bo_valid(struct sgpu_graphics *c, struct sgp
+ {
+     uint64_t attr=b->flags==SGPU_GRAPHICS_RO?CLIENT_PTE_RO:CLIENT_PTE_RW;
+     uint32_t va=c->va_base+b->first*SGPU_PAGE;
++    const uint64_t *pa_arr=b->imported?b->memory.pa:&c->pa[b->physical];
+     if (b->pte_verified) {
+-        if (c->ops.pte(c->ops.ctx,va)!=(c->pa[b->physical]|attr) ||
+-            c->ops.pte(c->ops.ctx,va+(b->pages-1u)*SGPU_PAGE)!=(c->pa[b->physical+b->pages-1u]|attr) ||
++        if (c->ops.pte(c->ops.ctx,va)!=(pa_arr[0]|attr) ||
++            c->ops.pte(c->ops.ctx,va+(b->pages-1u)*SGPU_PAGE)!=(pa_arr[b->pages-1u]|attr) ||
+             c->ops.pte(c->ops.ctx,va+b->pages*SGPU_PAGE))
+             return sgpu_graphics_fail(c,SG_GRAPHICS_PAGES_CHANGED);
+         return true;
+     }
+-    for (uint32_t i=0;i<b->pages;i++)
+-        if (c->ops.page_pa(c->ops.ctx,&b->memory,i)!=c->pa[b->physical+i] ||
++    for (uint32_t i=0;i<b->pages;i++) {
++        if (b->imported) {
++            if (c->ops.page_pa(c->ops.ctx,&b->memory,i)!=b->memory.pa[i] ||
++                c->ops.pte(c->ops.ctx,va+i*SGPU_PAGE)!=(b->memory.pa[i]|attr))
++                return sgpu_graphics_fail(c,SG_GRAPHICS_PAGES_CHANGED);
++        } else if (c->ops.page_pa(c->ops.ctx,&b->memory,i)!=c->pa[b->physical+i] ||
+             c->ops.pte(c->ops.ctx,va+i*SGPU_PAGE)!=(c->pa[b->physical+i]|attr))
+             return sgpu_graphics_fail(c,SG_GRAPHICS_PAGES_CHANGED);
++    }
+     if (c->ops.pte(c->ops.ctx,va+b->pages*SGPU_PAGE)) return sgpu_graphics_fail(c,SG_GRAPHICS_MAP);
+     b->pte_verified=true;
+     return true;
+@@ -245,9 +298,11 @@ static bool CLIENT_FN sgpu_graphics_retire(struct sgpu_graphics *c, struct sgpu_
+     for (uint32_t i=0;i<=b->pages;i++)
+         if (c->ops.pte(c->ops.ctx,va+i*SGPU_PAGE)) return sgpu_graphics_fail(c,SG_GRAPHICS_UNMAP);
+     for (uint32_t i=0;i<b->pages;i++) {
+-        c->physical_used[b->physical+i]=0;c->pa[b->physical+i]=0;c->va_used[b->first+i]=0;
++        if (!b->imported) {c->physical_used[b->physical+i]=0;c->pa[b->physical+i]=0;}
++        c->va_used[b->first+i]=0;
+     }
+-    c->va_used[b->first+b->pages]=0;c->retained_pages-=b->pages;
++    c->va_used[b->first+b->pages]=0;
++    if (!b->imported) c->retained_pages-=b->pages;
+     sgpu_graphics_ht_remove(c,b->handle);
+     c->ops.release(c->ops.ctx,&b->memory);memset(b,0,sizeof(*b));return true;
+ }
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+index eb1f721..aa9efd2 100644
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -36,7 +36,7 @@ struct sgpu_graphics_memory {
+ struct sgpu_graphics_bo {
+     struct sgpu_graphics_memory memory;
+     uint32_t handle, bytes, first, pages, physical, flags, last_sequence, seen_gen, snap_gen, snap_idx;
+-    bool live, private_ib, exposed, quarantine, cleaned_once, gpu_written, pte_verified;
++    bool live, private_ib, exposed, quarantine, cleaned_once, gpu_written, pte_verified, imported;
+ };
+ struct sgpu_graphics_ib { uint32_t handle, offset, bytes; };
+ struct sgpu_graphics_range { uint32_t handle, gpu_va, bytes, flags; };
+@@ -126,6 +126,8 @@ struct sgpu_graphics {
+ };
+ bool sgpu_graphics_init(struct sgpu_graphics *, uint64_t, const struct sgpu_graphics_ops *);
+ uint32_t sgpu_graphics_new(struct sgpu_graphics *, uint64_t, uint32_t, uint32_t);
++uint32_t sgpu_graphics_import(struct sgpu_graphics *, uint64_t, uint32_t, uint32_t,
++    const struct sgpu_graphics_memory *);
+ bool sgpu_graphics_info(const struct sgpu_graphics *, uint64_t, uint32_t, struct sgpu_graphics_range *);
+ bool sgpu_graphics_cpu(struct sgpu_graphics *, uint64_t, uint32_t, uint32_t, uint32_t, uint8_t **);
+ bool sgpu_graphics_free(struct sgpu_graphics *, uint64_t, uint32_t);
+diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_uapi.h
+index e10c89f..27034e3 100644
+--- a/bsd/dev/santoni_gpu_graphics_uapi.h
++++ b/bsd/dev/santoni_gpu_graphics_uapi.h
+@@ -6,7 +6,8 @@
+ #define SGPU_GRAPHICS_UAPI_HANDLES 512u
+ #define SGPU_GRAPHICS_HANDLE_SKIP_CLEAN 0x80000000u
+ enum sgpu_graphics_selector { SG_GFX_INFO,SG_GFX_NEW,SG_GFX_FREE,SG_GFX_BO_INFO,
+-    SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
++    SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS,
++    SG_GFX_IMPORT_SURFACE,SG_GFX_SURFACE_FENCE };
+ /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
+  * Observer role2 exposes five CPU-only status words, no BO or submit calls. */
+ #define SGPU_GRAPHICS_CLIENT_ADMIN 0u
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 5fed2b9..42d1da1 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -28,6 +28,7 @@ extern "C" {
+ #include "../../../bsd/dev/santoni_gpu_raster_batch.h"
+ extern ppnum_t pmap_find_phys(pmap_t,addr64_t);
+ }
++#include "SweetSurface.h"
+ 
+ #define GFX_PRIVATE_PAGES SGPU_GRAPHICS_PRIVATE_PAGES
+ #define GFX_PUBLIC_PAGES (SGPU_GRAPHICS_PAGES-GFX_PRIVATE_PAGES)
+@@ -38,7 +39,14 @@ struct gfx_pool {
+     uint8_t used[SGPU_GRAPHICS_MAX_PAGES];
+     uint32_t pages;
+ };
+-struct gfx_lease { gfx_pool *pool;uint32_t first,pages;bool live; };
++struct gfx_lease {
++    gfx_pool *pool;
++    uint32_t first,pages;
++    bool live,imported;
++    uint32_t ext_id;
++    SweetSurface *ext_surface;
++    uint64_t *ext_pa;
++};
+ static struct {
+     IOLock *lock;
+     task_t owner;
+@@ -174,7 +182,11 @@ static gfx_lease * __attribute__((noinline)) gfx_lease_for(const sgpu_graphics_m
+     uintptr_t value=m->cookie,first=(uintptr_t)&gfx.leases[0],end=(uintptr_t)&gfx.leases[SGPU_GRAPHICS_BOS];
+     if (value<first || value>=end || (value-first)%sizeof(gfx_lease)) return nullptr;
+     gfx_lease *l=(gfx_lease *)value;
+-    return l->live && l->pool && m->va==l->pool->bytes+l->first*SGPU_PAGE && m->pages==l->pages?l:nullptr;
++    if (!l->live || m->pages!=l->pages) return nullptr;
++    if (l->imported)
++        return !l->pool && l->ext_surface && l->ext_pa && m->pa==l->ext_pa &&
++            m->va==(uint8_t *)l->ext_surface->kernelAddress()?l:nullptr;
++    return l->pool && m->va==l->pool->bytes+l->first*SGPU_PAGE?l:nullptr;
+ }
+ static bool __attribute__((noinline)) gfx_allocate(void *,uint32_t bytes,bool private_ib,sgpu_graphics_memory *out)
+ {
+@@ -208,6 +220,12 @@ static void __attribute__((noinline)) gfx_release(void *,sgpu_graphics_memory *m
+ {
+     gfx_lease *l=gfx_lease_for(memory);
+     if (!l) return;
++    if (l->imported) {
++        if (l->ext_surface) l->ext_surface->release();
++        if (l->ext_pa) IOFreeData(l->ext_pa,(vm_size_t)l->pages*sizeof(uint64_t));
++        *l={};
++        return;
++    }
+     /* Core already proved CP/CB/TLB unmap. Return the slice to the SAME pool;
+      * existing user aliases cannot ever address the private command pool. */
+     for (uint32_t i=0;i<l->pages;i++) l->pool->used[l->first+i]=0;
+@@ -217,7 +235,19 @@ static uint64_t __attribute__((noinline)) gfx_page_pa(void *,const sgpu_graphics
+ {
+     gfx_lease *l=gfx_lease_for(memory);
+     if (!l || page>=memory->pages) return 0;
+-    return l->pool->pa[l->first+page];
++    return l->imported?l->ext_pa[page]:l->pool->pa[l->first+page];
++}
++extern "C" bool __attribute__((noinline)) santoni_gpu_graphics_wait_seq(uint32_t seq)
++{
++    if (!seq || !gfx.lock) return true;
++    IOLockLock(gfx.lock);
++    bool ok=true;
++    if (gfx.claimed && gfx.core.initialized && !gfx.core.closed &&
++        !gfx.core.quarantined && gfx.core.active==seq) {
++        ok=sgpu_graphics_wait(&gfx.core,gfx.core.owner,seq);
++    }
++    IOLockUnlock(gfx.lock);
++    return ok;
+ }
+ static bool __attribute__((noinline)) gfx_reserved(void *,uint64_t pa) { return sgpu_graphics_hw_reserved(pa); }
+ static bool __attribute__((noinline)) gfx_map(void *,uint32_t va,const uint64_t *pa,uint32_t pages,uint64_t attr,uint32_t guard)
+@@ -442,10 +472,13 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+     task_t owner_task=fTask;bool authorized=fTask==gfx.owner;
+     (void)fRenderer;
+     if(!authorized) {IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;}
+-    uint32_t in=selector==SG_GFX_NEW?2:(selector==SG_GFX_FREE || selector==SG_GFX_BO_INFO ||
++    uint32_t in=(selector==SG_GFX_NEW || selector==SG_GFX_IMPORT_SURFACE || selector==SG_GFX_SURFACE_FENCE)?2:
++        (selector==SG_GFX_FREE || selector==SG_GFX_BO_INFO ||
+         selector==SG_GFX_WAIT || selector==SG_GFX_CPU_PREP)?1:0;
+-    uint32_t out=selector==SG_GFX_INFO?10:selector==SG_GFX_NEW?4:selector==SG_GFX_BO_INFO?3:selector==SG_GFX_SUBMIT?1:0;
+-    if (selector>SG_GFX_CLOSE || a->scalarInputCount!=in || a->scalarOutputCount!=out ||
++    uint32_t out=selector==SG_GFX_INFO?10:(selector==SG_GFX_NEW || selector==SG_GFX_IMPORT_SURFACE)?4:
++        selector==SG_GFX_BO_INFO?3:selector==SG_GFX_SUBMIT?1:0;
++    if (selector>SG_GFX_SURFACE_FENCE || selector==SG_GFX_RENDERER_STATUS || a->scalarInputCount!=in ||
++        a->scalarOutputCount!=out ||
+         (in && !a->scalarInput) || (out && !a->scalarOutput) || a->structureInputDescriptor ||
+         a->structureOutputSize || a->structureOutputDescriptor ||
+         (selector==SG_GFX_SUBMIT?(a->structureInputSize!=sizeof(sgpu_graphics_wire_submit) || !a->structureInput):a->structureInputSize!=0)) {IOLockUnlock(gfx.lock);return kIOReturnBadArgument;}
+@@ -497,7 +530,19 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+             sgpu_graphics_ib *ibs=gfx.submit_ibs;for(unsigned i=0;i<request.ibs;i++)
+                 ibs[i]={request.ib[i].handle,request.ib[i].offset,request.ib[i].bytes};
+             uint32_t seq=sgpu_graphics_submit(&gfx.core,owner,ibs,request.ibs,request.handle,request.handles);
+-            if(seq) {output[0]=seq;result=kIOReturnSuccess;}else {
++            if(seq) {
++                for(uint32_t k=0;k<gfx.core.submit_nb;k++) {
++                    sgpu_graphics_bo *b=&gfx.core.bo[gfx.core.submit_slots[k]];
++                    if(b->live && b->imported && b->flags==SGPU_GRAPHICS_RW) {
++                        gfx_lease *l=gfx_lease_for(&b->memory);
++                        if(l && l->ext_surface) {
++                            __atomic_store_n(&l->ext_surface->gpuFenceSeq,seq,__ATOMIC_RELEASE);
++                            __atomic_store_n(&l->ext_surface->gpuWritten,true,__ATOMIC_RELEASE);
++                        }
++                    }
++                }
++                output[0]=seq;result=kIOReturnSuccess;
++            }else {
+                 static uint32_t sub_fail_logs=0;
+                 if(sub_fail_logs<64) {
+                     sub_fail_logs++;
+@@ -533,6 +578,130 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+              * Never run destructive dc ivac here or prior CPU writes in sub-allocated BOs get wiped! */
+             if(idle && !gfx.core.quarantined && gfx_ready(nullptr))result=kIOReturnSuccess;
+         }break;
++    case SG_GFX_IMPORT_SURFACE: {
++        uint64_t sid64=a->scalarInput[0],flags64=a->scalarInput[1];
++        if (!sid64 || sid64>UINT32_MAX || (flags64!=SGPU_GRAPHICS_RO && flags64!=SGPU_GRAPHICS_RW)) break;
++        uint32_t sid=(uint32_t)sid64,flags=(uint32_t)flags64;
++        bool already=false;
++        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++            sgpu_graphics_bo *b=&gfx.core.bo[i];
++            if (!b->live || !b->imported) continue;
++            gfx_lease *l=gfx_lease_for(&b->memory);
++            if (l && l->ext_id==sid) {
++                already=true;
++                if (b->flags==flags && sgpu_graphics_info(&gfx.core,owner,b->handle,&info)) {
++                    output[0]=b->handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=b->handle;
++                    result=kIOReturnSuccess;
++                } else {
++                    result=kIOReturnBusy;
++                }
++                break;
++            }
++        }
++        if (already) break;
++        IOLockUnlock(gfx.lock);
++        SweetSurface *s=sweet_surface_copy(sid);
++        uint32_t bytes=0,pages=0;
++        uintptr_t kva=0;
++        uint64_t *ext_pa=nullptr;
++        bool pa_ok=false;
++        if (s && s->memory && !s->wrapped && s->wrapDelta==0 && s->allocSize>0) {
++            bytes=(s->allocSize+SGPU_PAGE-1u)&~(SGPU_PAGE-1u);
++            if (bytes && bytes<=s->memory->getLength() && bytes<=gfx.core.bo_bytes) {
++                kva=s->kernelAddress();
++                if (kva && (kva&(SGPU_PAGE-1u))==0) {
++                    pages=bytes/SGPU_PAGE;
++                    ext_pa=(uint64_t *)IOMallocZeroData((vm_size_t)pages*sizeof(uint64_t));
++                    if (ext_pa) {
++                        pa_ok=true;
++                        for (uint32_t i=0;i<pages;i++) {
++                            IOByteCount segLen=0;
++                            IOPhysicalAddress seg=s->memory->getPhysicalSegment((IOByteCount)i*SGPU_PAGE,&segLen,kIOMemoryMapperNone);
++                            uint64_t pa=(uint64_t)seg;
++                            if (!pa || segLen<SGPU_PAGE || (pa&(SGPU_PAGE-1u))!=0 ||
++                                !sgpu_dma_pa_allowed(pa) || sgpu_graphics_hw_reserved(pa)) {
++                                pa_ok=false;break;
++                            }
++                            ext_pa[i]=pa;
++                        }
++                    }
++                }
++            }
++        }
++        IOLockLock(gfx.lock);
++        if (fClosed || fTask!=owner_task || fTask!=gfx.owner || !gfx.claimed ||
++            gfx.core.closed || gfx.core.quarantined) {
++            if (ext_pa) IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++            if (s) s->release();
++            IOLockUnlock(gfx.lock);return kIOReturnNotPermitted;
++        }
++        if (!pa_ok) {
++            if (ext_pa) IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++            if (s) s->release();
++            result=kIOReturnUnsupported;break;
++        }
++        bool raced=false;
++        for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++            sgpu_graphics_bo *b=&gfx.core.bo[i];
++            if (!b->live || !b->imported) continue;
++            gfx_lease *l=gfx_lease_for(&b->memory);
++            if (l && l->ext_id==sid) {
++                raced=true;
++                if (b->flags==flags && sgpu_graphics_info(&gfx.core,owner,b->handle,&info)) {
++                    output[0]=b->handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=b->handle;
++                    result=kIOReturnSuccess;
++                } else {
++                    result=kIOReturnBusy;
++                }
++                break;
++            }
++        }
++        if (raced) {
++            IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++            s->release();
++            break;
++        }
++        if (gfx.core.active && !sgpu_graphics_wait(&gfx.core,owner,gfx.core.active)) {
++            IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++            s->release();
++            result=kIOReturnNotReady;break;
++        }
++        uint32_t slot=SGPU_GRAPHICS_BOS;
++        for (uint32_t i=0;i<SGPU_GRAPHICS_BOS;i++) if (!gfx.leases[i].live) {slot=i;break;}
++        if (slot==SGPU_GRAPHICS_BOS) {
++            IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++            s->release();
++            result=kIOReturnNoMemory;break;
++        }
++        gfx.leases[slot]={nullptr,0,pages,true,true,sid,s,ext_pa};
++        sgpu_graphics_memory mem={(uint8_t *)kva,ext_pa,(uintptr_t)&gfx.leases[slot],pages};
++        uint32_t handle=sgpu_graphics_import(&gfx.core,owner,bytes,flags,&mem);
++        if (handle && sgpu_graphics_info(&gfx.core,owner,handle,&info)) {
++            output[0]=handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=handle;
++            result=kIOReturnSuccess;
++        } else {
++            bool owned=false;
++            for (unsigned i=0;i<SGPU_GRAPHICS_BOS;i++) {
++                if (gfx.core.bo[i].live && gfx.core.bo[i].memory.cookie==(uintptr_t)&gfx.leases[slot]) {
++                    owned=true;break;
++                }
++            }
++            if (!owned) {
++                gfx.leases[slot]={};
++                IOFreeData(ext_pa,(vm_size_t)pages*sizeof(uint64_t));
++                s->release();
++            }
++            result=kIOReturnNoMemory;
++        }
++        break;
++    }
++    case SG_GFX_SURFACE_FENCE: {
++        uint64_t sid64=a->scalarInput[0],seq64=a->scalarInput[1];
++        if (!sid64 || sid64>UINT32_MAX || seq64>UINT32_MAX) break;
++        IOLockUnlock(gfx.lock);
++        sweet_surface_set_gpu_fence((uint32_t)sid64,(uint32_t)seq64);
++        return kIOReturnSuccess;
++    }
+     case SG_GFX_CLOSE: {
+         bool clean=sgpu_graphics_close(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
+         if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ddbac08..8a6b1dc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -230,6 +230,10 @@ public:
+  * the brightness slider is dead. It then sets "brightness-nits" here
+  * (SetBLDriverNitsValue) and IOMFBBrightnessLevel on the framebuffer.
+  */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern "C" bool santoni_gpu_graphics_wait_seq(uint32_t seq);
++#endif
++
+ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ public:
+@@ -1309,17 +1313,28 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
+ 			uintptr_t va = s->kernelAddress();
+ 			if (va != 0) {
+-				/*
+-				 * Copy into our back buffer and flip: CoreAnimation may start the
+-				 * next frame in this surface at once, so scanning it directly let
+-				 * the panel show frames half drawn. Cached to cached, a few ms.
+-				 */
+-				if (fFlip[0] != NULL) {
++				if (fMdp5Rgb0 && !ox && !oy && s->bytesPerRow >= fWidth * 4 &&
++				    (s->bytesPerRow & 0xfu) == 0 &&
++				    s->pixelFormat == SWEET_FB_FORMAT_BGRA) {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++					uint32_t gseq = sweet_surface_get_gpu_fence(s);
++					if (gseq != 0) {
++						(void)santoni_gpu_graphics_wait_seq(gseq);
++					}
++#endif
++					if (!sweet_surface_is_gpu_written(s)) {
++						sweet_dcache_clean((vm_offset_t)(va + s->offset),
++						    (unsigned)((uint64_t)fHeight * s->bytesPerRow));
++					}
++					scanFrom(pa, s->bytesPerRow);
++					fScanDirect = true;
++				} else if (fFlip[0] != NULL) {
+ 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+ 					    s->bytesPerRow);
+ 				} else {
+ 					sweet_dcache_clean((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow), (unsigned)((uint64_t)fHeight * s->bytesPerRow));
+ 					scanFrom(pa, s->bytesPerRow);
++					fScanDirect = true;
+ 				}
+ 				ok = true;
+ 				IOLockLock(fLock);
+@@ -1465,6 +1480,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 	fConsShown = false;
++	fScanDirect = false;
+ #if defined(SANTONI)
+     if (gpuPresent(rec)) return;
+     gpuRestoreShadow();
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 499ea3b..bb1d193 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1472,10 +1472,37 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
++		__atomic_store_n(&s->gpuWritten, false, __ATOMIC_RELEASE);
++		__atomic_store_n(&s->gpuFenceSeq, 0u, __ATOMIC_RELEASE);
++	}
+ 	s->release();
+ 	return ret;
+ }
+ 
++extern "C" uint32_t
++sweet_surface_get_gpu_fence(SweetSurface *surface)
++{
++	return surface ? __atomic_load_n(&surface->gpuFenceSeq, __ATOMIC_ACQUIRE) : 0u;
++}
++
++extern "C" void
++sweet_surface_set_gpu_fence(uint32_t id, uint32_t seq)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s != NULL) {
++		__atomic_store_n(&s->gpuFenceSeq, seq, __ATOMIC_RELEASE);
++		__atomic_store_n(&s->gpuWritten, true, __ATOMIC_RELEASE);
++		s->release();
++	}
++}
++
++extern "C" bool
++sweet_surface_is_gpu_written(SweetSurface *surface)
++{
++	return surface ? __atomic_load_n(&surface->gpuWritten, __ATOMIC_ACQUIRE) : false;
++}
++
+ /*
+  * The framework drops a surface in two steps: trap 4 under its cache lock,
+  * trap 5 after it. A lookup in between must get a view of its own (not "you
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 79727e9..231fbcc 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -41,12 +41,14 @@ public:
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	uint64_t                  scanoutPhys;  /* topaz: physically contiguous scanout slot, or 0 */
+ 	int                       scanoutSlot;  /* pool slot, -1 when not from the pool */
++	uint32_t                  gpuFenceSeq;  /* last GPU sequence rendering to this surface */
++	bool                      gpuWritten;   /* DRAM holds latest GPU frame (skip CPU dc cvac) */
+ 	OSDictionary             *values;       /* IOSurfaceSetValue & co. */
+ 	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
+ 	uint32_t                  wrapDelta;    /* wrapped client memory: where it starts in its first page */
+ 	bool                      wrapped;      /* memory is a prepared range of a task (IOSurfaceWrapClient*) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; gpuFenceSeq = 0; gpuWritten = false; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -81,6 +83,12 @@ SweetSurface *sweet_surface_create_buffer(uint32_t width, uint32_t height,
+ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2);
+ void sweet_scanout_pool_init(uint32_t width, uint32_t height);
+ 
++extern "C" {
++uint32_t sweet_surface_get_gpu_fence(SweetSurface *surface);
++void     sweet_surface_set_gpu_fence(uint32_t id, uint32_t seq);
++bool     sweet_surface_is_gpu_written(SweetSurface *surface);
++}
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
